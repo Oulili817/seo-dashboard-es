@@ -90,6 +90,7 @@ st.markdown("""
     .source-sheet { background: #F0FDF4; color: #16A34A; }
     .source-fallback { background: #FFF6E5; color: #D97706; }
     .source-override { background: #F1F0F7; color: #7C3AED; }
+    .source-none { background: #F1F5F9; color: #64748B; }
     
     .wk-table { width: 100%; border-collapse: collapse; font-family: 'Poppins', 'Segoe UI', sans-serif; background: #fff; border-radius: 12px; overflow: hidden; }
     .wk-table th { background-color: #F8FAFC; padding: 14px 16px; border: 1px solid #E2E8F0; text-align: center; color: #475569; font-weight: 600; font-size: 14px; }
@@ -127,14 +128,16 @@ if not st.session_state["authenticated"]:
     st.stop()
 
 # ==========================================
-# 0.2 本地兜底目标配置 (网络异常或表中某月尚未填写时平滑回退)
+# 0.2 目标规则与本地兜底配置
 # ==========================================
+# GEO 目标从 2026-11 起设立，早于该月份的 GEO 目标统一为 0
+GEO_START_MONTH = "2026-11"
+
+# 仅在网络请求失败或某月在表中尚未填写时作为兜底（不再覆盖真实表格值）
 FALLBACK_MONTHLY_TARGETS = {
-    "2026-09": {"sales": 4500.0, "traffic": 6500, "geo_sales": 600.0,  "ai_traffic": 500},
-    "2026-10": {"sales": 5500.0, "traffic": 7500, "geo_sales": 800.0,  "ai_traffic": 600},
+    "2026-10": {"sales": 3700.0, "traffic": 7000, "geo_sales": 0.0,    "ai_traffic": 0},
     "2026-11": {"sales": 6500.0, "traffic": 8500, "geo_sales": 1200.0, "ai_traffic": 800},
-    "2026-12": {"sales": 7000.0, "traffic": 9000, "geo_sales": 1500.0, "ai_traffic": 1000},
-    "_default": {"sales": 3000.0, "traffic": 6100, "geo_sales": 500.0, "ai_traffic": 500},
+    "_default": {"sales": 0.0,   "traffic": 0,    "geo_sales": 0.0,    "ai_traffic": 0},
 }
 
 # ==========================================
@@ -145,9 +148,9 @@ GSC_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTzi-PSTqsbOE_3Gm
 SUPERSET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTzi-PSTqsbOE_3GmT9xOU-2UNiXhlUYeW118jPq4pFBY3arsMbVtIr1BAMbv5qYL3BFmKqzcb5vBAO/pub?gid=1272454464&single=true&output=csv"
 AI_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTzi-PSTqsbOE_3GmT9xOU-2UNiXhlUYeW118jPq4pFBY3arsMbVtIr1BAMbv5qYL3BFmKqzcb5vBAO/pub?gid=779297131&single=true&output=csv"
 
-# 三个月度目标表 CSV 数据源（仅读取 ES 站）
-TARGET_SALES_GEO_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1053374360&single=true&output=csv"
-TARGET_TRAFFIC_URL   = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1412442572&single=true&output=csv"
+# 三个月度目标表 CSV 数据源（均按横排站点提取 ES 站 D 列 / P 列）
+TARGET_SALES_GEO_URL  = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1053374360&single=true&output=csv"
+TARGET_TRAFFIC_URL    = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1412442572&single=true&output=csv"
 TARGET_AI_TRAFFIC_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1422984365&single=true&output=csv"
 
 def hex_to_rgba(hex_color, alpha=0.1):
@@ -182,201 +185,259 @@ def parse_clean_number(val):
     except:
         return None
 
-def parse_month_key(val, year_hint=None):
-    """将常见月份格式统一解析为 YYYY-MM"""
+def parse_daily_ym(val):
+    """解析逐日日期单元格（如 2026/10/31 或 2026-10-31）并返回 YYYY-MM"""
     if pd.isna(val):
         return None
     s = str(val).strip()
-    if not s or s.lower() == 'nan':
-        return None
-    # 1) YYYY-MM / YYYY/M / YYYY年M月 / YYYY-MM-DD / YYYY/M/D
-    m = re.match(r'^(\d{4})\s*[-/.年]\s*(\d{1,2})(?:\s*[-/.月日]|\s|$)', s)
+    m = re.match(r'^(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})', s)
     if m:
-        yr, mo = int(m.group(1)), int(m.group(2))
-        if 2000 <= yr <= 2100 and 1 <= mo <= 12:
+        yr, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= dy <= 31:
             return f"{yr:04d}-{mo:02d}"
-    # 2) YYYYMM（如 202611）
-    m = re.match(r'^(20\d{2})(0[1-9]|1[0-2])$', s)
-    if m:
-        return f"{m.group(1)}-{m.group(2)}"
-    # 3) M月（如 11月），依赖 year_hint
-    m = re.match(r'^(\d{1,2})\s*月$', s)
-    if m:
-        mo = int(m.group(1))
-        if 1 <= mo <= 12 and year_hint:
-            return f"{int(year_hint):04d}-{mo:02d}"
-    # 4) 英文月份（如 Nov 2026 / 2026-Nov）
-    if re.search(r'[a-zA-Z]{3}', s) and re.search(r'\d{2,4}', s):
-        dt = pd.to_datetime(s, errors='coerce')
-        if pd.notna(dt):
-            return f"{dt.year:04d}-{dt.month:02d}"
     return None
 
-def detect_site_in_text(text):
-    """识别单元格中的站点标签：返回 'ES'、'OTHER'、'SUMMARY' 或 None"""
-    if pd.isna(text):
-        return None
-    s = str(text).strip()
-    if not s or len(s) > 35:
-        return None
-    low = s.lower()
-    if any(k in low for k in ['总计', '合计', '汇总', '小计', 'grand total', 'total']):
-        return 'SUMMARY'
-    if re.search(r'(^|[^a-z])es([^a-z]|$)', low) or '西班牙' in low or '西语' in low or re.search(r'(^|[^a-z])spain([^a-z]|$)', low):
-        return 'ES'
-    other_codes = r'(^|[^a-z])(fr|de|it|jp|uk|us|nl|pl|pt|ca|au|mx|br|se|dk|be|ch|at|eu)([^a-z]|$)'
-    other_cn = ['法国', '法语', '德国', '德语', '意大利', '意语', '日本', '日语', '英国', '美国', '英语', '荷兰', '荷语', '波兰', '波语', '葡萄牙', '葡语']
-    if re.search(other_codes, low) or any(k in low for k in other_cn):
-        return 'OTHER'
-    return None
-
-def parse_single_target_csv(url, col_idx_map, default_year):
+def parse_sales_geo_target_csv(url):
     """
-    通用 ES 站点目标 CSV 解析器：
-    - col_idx_map: {目标字段名: 列索引}, 如 {'sales': 3, 'geo_sales': 15} (D=3, P=15)
-    - 兼容 A/B/C 列任意组合存放月份与站点，并自动处理 Google Sheets 合并单元格
+    精准解析《SEO销售额目标完成情况》表（gid=1053374360）：
+    - 左侧区块（A~K列）：A列为逐日日期 + 月底汇总行（总计 / 分站点目标 / 完成率），D列（索引3）为 ES 站 SEO 销售额
+    - 右侧区块（M~W列）：M列（或与A列同行对齐）为 GEO 日期与汇总行，P列（索引15）为 ES 站 GEO 销售额
+    - 仅记录 >= GEO_START_MONTH 的 GEO 目标；同时提取官方月度【总计】作为历史月实际校验值
     """
-    parsed = {}
+    targets, actuals = {}, {}
     status = {"ok": False, "rows_matched": 0, "error": None, "sample_headers": []}
     try:
         df = pd.read_csv(ensure_csv_url(url), header=None)
         if df.empty:
             status["error"] = "CSV 内容为空"
-            return parsed, status
+            return targets, actuals, status
 
-        # 记录前 2 行表头预览供排查
+        # 表头预览
         for r_i in range(min(2, len(df))):
-            row_preview = [f"{chr(65+c) if c < 26 else c}:{str(df.iloc[r_i, c]).strip()}" for c in range(min(18, df.shape[1])) if pd.notna(df.iloc[r_i, c]) and str(df.iloc[r_i, c]).strip() != '']
-            if row_preview:
-                status["sample_headers"].append(" | ".join(row_preview[:10]))
+            row_prev = [
+                f"{chr(65+c) if c < 26 else c}:{str(df.iloc[r_i, c]).strip()}"
+                for c in range(min(18, df.shape[1]))
+                if pd.notna(df.iloc[r_i, c]) and str(df.iloc[r_i, c]).strip() != ''
+            ]
+            if row_prev:
+                status["sample_headers"].append(" | ".join(row_prev[:10]))
 
-        # 从前 3 行中探测可能存在的“月份列”和“站点列”
-        scan_cols = [c for c in [0, 1, 2] if c < df.shape[1]]
-        for r_i in range(min(3, len(df))):
-            for c_i in range(df.shape[1]):
-                if c_i in col_idx_map.values():
+        # 动态定位左右两个区块的 ES 列（默认 D=3, P=15）
+        es_seo_col = 3
+        es_geo_col = 15 if df.shape[1] > 15 else None
+
+        for r_i in range(min(5, len(df))):
+            for c_i in range(min(11, df.shape[1])):
+                if str(df.iloc[r_i, c_i]).strip().upper() == 'ES':
+                    es_seo_col = c_i
+                    break
+            if df.shape[1] > 12:
+                for c_i in range(12, df.shape[1]):
+                    if str(df.iloc[r_i, c_i]).strip().upper() == 'ES':
+                        es_geo_col = c_i
+                        break
+
+        # 通用区块扫描函数：根据指定标签列和 ES 数值列提取每个月的 分站点目标 和 总计
+        def scan_block(label_col, val_col, field_key, min_target_ym=None):
+            matched = 0
+            cur_ym = None
+            cur_year = None
+            for r_i in range(len(df)):
+                raw_lbl = df.iloc[r_i, label_col] if label_col < df.shape[1] else None
+                if pd.isna(raw_lbl):
                     continue
-                cell = str(df.iloc[r_i, c_i]).strip().lower()
-                if any(k in cell for k in ['站点', '国家', '语种', '语言', 'site', 'country', 'market', '月份', '日期', '时间', 'month', 'date']):
-                    if c_i not in scan_cols:
-                        scan_cols.append(c_i)
+                lbl = str(raw_lbl).strip()
+                if not lbl or lbl.lower() == 'nan':
+                    continue
 
-        last_year = default_year
-        last_month = None
-        last_site = None
-        fallback_no_month = {}
+                # 1) 逐日日期行 -> 锁定当前所属月份
+                ym = parse_daily_ym(lbl)
+                if ym:
+                    cur_ym = ym
+                    cur_year = int(ym[:4])
+                    continue
+
+                # 2) 年份标题行（如 2026年 (SEO)）
+                m_yr = re.search(r'(20\d{2})\s*年?', lbl)
+                if m_yr and ('目标' not in lbl) and ('总计' not in lbl):
+                    cur_year = int(m_yr.group(1))
+                    continue
+
+                # 3) 如果遇到 "10月SEO总目标" 且之前没抓到 cur_ym，用它补齐年份月份
+                if cur_ym is None and cur_year is not None:
+                    m_mo = re.search(r'(\d{1,2})\s*月', lbl)
+                    if m_mo and '目标' in lbl:
+                        cur_ym = f"{cur_year:04d}-{int(m_mo.group(1)):02d}"
+
+                if not cur_ym or val_col is None or val_col >= df.shape[1]:
+                    continue
+
+                # 4) 分站点目标行
+                if '分站点目标' in lbl or (lbl.endswith('目标') and '总目标' not in lbl):
+                    num = parse_clean_number(df.iloc[r_i, val_col])
+                    if num is not None:
+                        if min_target_ym is None or cur_ym >= min_target_ym:
+                            targets.setdefault(cur_ym, {})[field_key] = num
+                            matched += 1
+                # 5) 月度实际总计行
+                elif lbl == '总计' or ('总计' in lbl and '目标' not in lbl):
+                    num = parse_clean_number(df.iloc[r_i, val_col])
+                    if num is not None:
+                        actuals.setdefault(cur_ym, {})[field_key] = num
+            return matched
+
+        # 扫描左侧 SEO 销售额区块（A列标签 + D列ES数值）
+        seo_matched = scan_block(0, es_seo_col, "sales", min_target_ym=None)
+
+        # 扫描右侧 GEO 销售额区块（自动探测 M 列等独立标签列；若共用 A 列则直接用 A 列）
+        geo_matched = 0
+        if es_geo_col is not None and es_geo_col < df.shape[1]:
+            geo_label_col = None
+            candidate_cols = [c for c in [es_geo_col - 3, 12, 11, 13] if 11 <= c < es_geo_col]
+            for c_i in candidate_cols:
+                col_texts = df.iloc[:, c_i].dropna().astype(str)
+                if col_texts.str.contains('分站点目标|总计', regex=True).any():
+                    geo_label_col = c_i
+                    break
+            if geo_label_col is not None:
+                geo_matched = scan_block(geo_label_col, es_geo_col, "geo_sales", min_target_ym=GEO_START_MONTH)
+            else:
+                geo_matched = scan_block(0, es_geo_col, "geo_sales", min_target_ym=GEO_START_MONTH)
+
+        status["rows_matched"] = seo_matched + geo_matched
+        status["ok"] = True
+    except Exception as e:
+        status["error"] = str(e)
+    return targets, actuals, status
+
+def parse_monthly_block_target_csv(url, field_key, default_year, today_date, min_target_ym=None):
+    """
+    精准解析《SEO月度流量目标》（gid=1412442572）与《GEO月度目标》（gid=1422984365）：
+    - 按月分块由上至下倒序排列（如 11月份目标 -> 10月份目标 / 10月份实际完成 -> 9月份...）
+    - 表头行横向列出 DE / FR / ES / IT...，ES 对应 D 列（索引3）
+    - 自动识别跨年（如从 1月份 往下遇到 12月份 时年份自动 -1），并同步提取目标值与实际完成值
+    """
+    targets, actuals = {}, {}
+    status = {"ok": False, "rows_matched": 0, "error": None, "sample_headers": []}
+    try:
+        df = pd.read_csv(ensure_csv_url(url), header=None)
+        if df.empty:
+            status["error"] = "CSV 内容为空"
+            return targets, actuals, status
+
+        for r_i in range(min(3, len(df))):
+            row_prev = [
+                f"{chr(65+c) if c < 26 else c}:{str(df.iloc[r_i, c]).strip()}"
+                for c in range(min(11, df.shape[1]))
+                if pd.notna(df.iloc[r_i, c]) and str(df.iloc[r_i, c]).strip() != ''
+            ]
+            if row_prev:
+                status["sample_headers"].append(" | ".join(row_prev[:8]))
+
+        es_col = 3  # 默认 D 列
+        cur_year = default_year
+        prev_mo = None
+        has_explicit_year = False
 
         for r_i in range(len(df)):
             row = df.iloc[r_i]
-            row_month = None
-            row_site = None
-            is_summary = False
-            has_id_text = False
+            row_cells = [str(x).strip() for x in row.values if pd.notna(x) and str(x).strip() != '']
+            if not row_cells:
+                continue
 
-            for c_i in scan_cols:
-                val = row.iloc[c_i]
-                if pd.isna(val) or str(val).strip() == '':
+            # 1) 站点表头行（横向含 DE / FR / ES）-> 更新 ES 列索引
+            upper_row = [str(x).strip().upper() if pd.notna(x) else '' for x in row.values]
+            if 'ES' in upper_row and ('DE' in upper_row or 'FR' in upper_row or '总计' in upper_row):
+                es_col = upper_row.index('ES')
+                continue
+
+            # 2) 标题行若显式标注年份（如 2025年SEO流量目标）-> 锁定年份
+            row_joined = " ".join(row_cells)
+            lbl = str(row.iloc[0]).strip() if pd.notna(row.iloc[0]) else ''
+            if not any(k in lbl for k in ['目标', '实际', '完成']):
+                m_yr_title = re.search(r'(20\d{2})\s*年?', row_joined)
+                if m_yr_title:
+                    cur_year = int(m_yr_title.group(1))
+                    prev_mo = None
+                    has_explicit_year = True
+                continue
+
+            # 3) 跳过完成率行
+            if '率' in lbl:
+                continue
+
+            # 4) 解析 A 列中的月份（支持 "11月份目标" / "10月份实际完成" / "2026年10月目标" / "2026-10目标"）
+            m_full = re.search(r'(20\d{2})\s*[-/.年]\s*(\d{1,2})', lbl)
+            m_mo_only = re.search(r'(\d{1,2})\s*月', lbl)
+
+            if m_full:
+                yr = int(m_full.group(1))
+                mo = int(m_full.group(2))
+                cur_year = yr
+                has_explicit_year = True
+            elif m_mo_only:
+                mo = int(m_mo_only.group(1))
+                if not (1 <= mo <= 12):
                     continue
-                s = str(val).strip()
-                has_id_text = True
-
-                # 独立年份单元格（如 2026 / 2026年）
-                m_yr = re.match(r'^(20\d{2})\s*年?$', s)
-                if m_yr:
-                    last_year = int(m_yr.group(1))
-                    continue
-
-                if row_month is None:
-                    mk = parse_month_key(s, year_hint=last_year)
-                    if mk:
-                        row_month = mk
-                        last_year = int(mk[:4])
-                        continue
-
-                site_tag = detect_site_in_text(s)
-                if site_tag == 'SUMMARY':
-                    is_summary = True
-                elif site_tag in ('ES', 'OTHER') and row_site is None:
-                    row_site = site_tag
-
-            if is_summary:
-                last_site = None
-                continue
-
-            if not has_id_text:
-                continue
-
-            # 合并单元格向下继承逻辑
-            if row_month is not None:
-                effective_month = row_month
-                last_month = row_month
-            elif row_site is not None:
-                effective_month = last_month
+                if prev_mo is None:
+                    # 首个无年份月份若大于当前月+1（例如跨年初 1 月表里最顶行仍是 12 月），自动回退一年
+                    if (not has_explicit_year) and mo > today_date.month + 1 and cur_year == today_date.year:
+                        cur_year -= 1
+                elif mo > prev_mo:
+                    # 自上而下倒序排列时，月份突然变大（如 1月 -> 12月）代表跨入上一年
+                    cur_year -= 1
+                yr = cur_year
             else:
-                effective_month = None
-
-            if row_site is not None:
-                effective_site = row_site
-                last_site = row_site
-            elif row_month is not None:
-                effective_site = last_site
-            else:
-                effective_site = None
-
-            if effective_site != 'ES':
                 continue
 
-            # 提取指定列（D 列 / P 列）的数值
-            extracted = {}
-            for field_name, col_idx in col_idx_map.items():
-                if col_idx < df.shape[1]:
-                    num = parse_clean_number(row.iloc[col_idx])
-                    if num is not None:
-                        extracted[field_name] = num
-
-            if not extracted:
+            if not (1 <= mo <= 12) or es_col >= df.shape[1]:
                 continue
 
-            if effective_month:
-                if effective_month not in parsed:
-                    parsed[effective_month] = {}
-                for k, v in extracted.items():
-                    if k not in parsed[effective_month] or parsed[effective_month][k] == 0:
-                        parsed[effective_month][k] = v
-                status["rows_matched"] += 1
-            else:
-                fallback_no_month.update(extracted)
+            prev_mo = mo
+            ym = f"{yr:04d}-{mo:02d}"
+            num = parse_clean_number(row.iloc[es_col])
+            if num is None:
+                continue
 
-        if not parsed and fallback_no_month:
-            parsed["_no_month"] = fallback_no_month
-            status["rows_matched"] = 1
+            if '实际' in lbl or ('完成' in lbl and '目标' not in lbl):
+                actuals.setdefault(ym, {})[field_key] = num
+            elif '目标' in lbl:
+                if min_target_ym is None or ym >= min_target_ym:
+                    targets.setdefault(ym, {})[field_key] = num
+                    status["rows_matched"] += 1
 
         status["ok"] = True
     except Exception as e:
         status["error"] = str(e)
-    return parsed, status
+    return targets, actuals, status
 
 @st.cache_data(ttl=600)
-def load_all_targets(sales_geo_url, traffic_url, ai_traffic_url, default_year):
-    """合并三个 Google Sheets 目标表的 ES 月度目标"""
-    merged = {}
+def load_all_targets(sales_geo_url, traffic_url, ai_traffic_url, default_year, today_date):
+    """合并三个 Google Sheets 目标表的 ES 月度目标值与官方月度实际值"""
+    merged_targets = {}
+    merged_actuals = {}
     statuses = {}
 
-    sources = [
-        ("sales_geo", sales_geo_url, {"sales": 3, "geo_sales": 15}),  # D 列 & P 列
-        ("traffic",   traffic_url,   {"traffic": 3}),                 # D 列
-        ("ai_traffic", ai_traffic_url, {"ai_traffic": 3}),            # D 列
-    ]
+    def merge_into(dst, src):
+        for ym, vals in src.items():
+            dst.setdefault(ym, {}).update(vals)
 
-    for name, url, col_map in sources:
-        data, st_info = parse_single_target_csv(url, col_map, default_year)
-        statuses[name] = st_info
-        for m_key, vals in data.items():
-            if m_key not in merged:
-                merged[m_key] = {}
-            merged[m_key].update(vals)
+    t1, a1, s1 = parse_sales_geo_target_csv(sales_geo_url)
+    merge_into(merged_targets, t1)
+    merge_into(merged_actuals, a1)
+    statuses["sales_geo"] = s1
 
-    return merged, statuses
+    t2, a2, s2 = parse_monthly_block_target_csv(traffic_url, "traffic", default_year, today_date, min_target_ym=None)
+    merge_into(merged_targets, t2)
+    merge_into(merged_actuals, a2)
+    statuses["traffic"] = s2
+
+    t3, a3, s3 = parse_monthly_block_target_csv(ai_traffic_url, "ai_traffic", default_year, today_date, min_target_ym=GEO_START_MONTH)
+    merge_into(merged_targets, t3)
+    merge_into(merged_actuals, a3)
+    statuses["ai_traffic"] = s3
+
+    return merged_targets, merged_actuals, statuses
 
 @st.cache_data(ttl=600)
 def load_and_clean_data(url):
@@ -536,8 +597,8 @@ try:
         t_minus_2 = today - timedelta(days=2)
 
         df_es = load_and_clean_data(sheet_url)
-        sheet_targets, target_statuses = load_all_targets(
-            TARGET_SALES_GEO_URL, TARGET_TRAFFIC_URL, TARGET_AI_TRAFFIC_URL, t_minus_2.year
+        sheet_targets, sheet_actuals, target_statuses = load_all_targets(
+            TARGET_SALES_GEO_URL, TARGET_TRAFFIC_URL, TARGET_AI_TRAFFIC_URL, t_minus_2.year, today
         )
 
         try: df_gsc = load_gsc_data(GSC_CSV_URL)
@@ -574,11 +635,14 @@ try:
         # ==========================================
         date_mapping = {}
         for col in df_es.columns:
-            if col not in ['Metric', 'Metric_Norm']:
-                try:
-                    dt = pd.to_datetime(col).date()
-                    date_mapping[col] = dt
-                except: pass
+            if col not in ['Metric', 'Metric_Norm'] and '_重复_' not in str(col):
+                col_s = str(col).strip()
+                # 仅映射规范的逐日日期列，避免误把月汇总列当成 1 号重复累加
+                if re.match(r'^20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}$', col_s):
+                    try:
+                        dt = pd.to_datetime(col_s).date()
+                        date_mapping[col] = dt
+                    except: pass
 
         def get_sum(metric_name, cols, is_currency=False):
             target = re.sub(r'\s+', '', metric_name).lower()
@@ -613,11 +677,10 @@ try:
             return 0
 
         # ==========================================
-        # 3.1 Target Achievement（自动读取目标 CSV + 月份切换 + 本地兜底）
+        # 3.1 Target Achievement（自动读取目标 CSV + 月份切换 + GEO 11月前归零）
         # ==========================================
         default_target_month = f"{t_minus_2.year:04d}-{t_minus_2.month:02d}"
 
-        # 汇总所有可选月份（倒序排列，最新月份在前）
         month_set = {default_target_month}
         for dt in date_mapping.values():
             if dt <= today:
@@ -661,29 +724,42 @@ try:
         sel_month_start = date(sel_y, sel_m, 1)
         sel_month_end = min(date(sel_y, sel_m, sel_last_day), today) if (sel_y == current_year and sel_m == current_month) else date(sel_y, sel_m, sel_last_day)
 
-        # 按所选自然月汇总实际业绩
+        # 按所选自然月从 All 日报汇总实际业绩
         sel_month_cols = [col for col, dt in date_mapping.items() if sel_month_start <= dt <= sel_month_end]
-        sel_sales = get_sum('Superset SEO销售额', sel_month_cols, True)
-        sel_traffic = get_sum('SEO流量', sel_month_cols)
-        sel_geo_sales = get_sum('Superset GEO销售额', sel_month_cols, True)
-        sel_ai_traffic = get_sum('AI Assistant 流量', sel_month_cols)
+        daily_sales = get_sum('Superset SEO销售额', sel_month_cols, True)
+        daily_traffic = get_sum('SEO流量', sel_month_cols)
+        daily_geo_sales = get_sum('Superset GEO销售额', sel_month_cols, True)
+        daily_ai_traffic = get_sum('AI Assistant 流量', sel_month_cols)
 
-        # 解析所选月份的目标值（优先级：Google Sheets 实时数据 > 本地同月兜底 > 本地默认兜底）
+        # 实际完成值口径：目标表已填写官方月度实际完成（如 10月份实际完成 / 历史月总计）时优先取官方月度值，否则取日报实时累加
+        is_completed_month = selected_month < default_target_month
+        def resolve_actual_value(field_key, daily_val, prefer_sheet_always=False):
+            has_sheet_act = (selected_month in sheet_actuals) and (field_key in sheet_actuals[selected_month]) and (sheet_actuals[selected_month][field_key] > 0)
+            if has_sheet_act and (prefer_sheet_always or is_completed_month):
+                return float(sheet_actuals[selected_month][field_key])
+            return float(daily_val)
+
+        sel_sales      = resolve_actual_value("sales", daily_sales, prefer_sheet_always=False)
+        sel_traffic    = resolve_actual_value("traffic", daily_traffic, prefer_sheet_always=True)
+        sel_geo_sales  = resolve_actual_value("geo_sales", daily_geo_sales, prefer_sheet_always=False)
+        sel_ai_traffic = resolve_actual_value("ai_traffic", daily_ai_traffic, prefer_sheet_always=True)
+
+        # 解析目标值：GEO 指标在 2026-11 之前强制为 0；其余按 Google Sheets > 本地同月兜底 > 0
         def resolve_target_value(field_key):
+            if field_key in ("geo_sales", "ai_traffic") and selected_month < GEO_START_MONTH:
+                return 0.0, "11月起设立"
             if selected_month in sheet_targets and field_key in sheet_targets[selected_month]:
                 return float(sheet_targets[selected_month][field_key]), "Google Sheets"
-            if "_no_month" in sheet_targets and field_key in sheet_targets["_no_month"] and selected_month == default_target_month:
-                return float(sheet_targets["_no_month"][field_key]), "Google Sheets"
             if selected_month in FALLBACK_MONTHLY_TARGETS and field_key in FALLBACK_MONTHLY_TARGETS[selected_month]:
                 return float(FALLBACK_MONTHLY_TARGETS[selected_month][field_key]), "本地兜底"
-            return float(FALLBACK_MONTHLY_TARGETS["_default"][field_key]), "本地默认"
+            return float(FALLBACK_MONTHLY_TARGETS["_default"][field_key]), "未设置"
 
         target_sales, src_sales = resolve_target_value("sales")
         target_traffic, src_traffic = resolve_target_value("traffic")
         target_geo_sales, src_geo_sales = resolve_target_value("geo_sales")
         target_ai_traffic, src_ai_traffic = resolve_target_value("ai_traffic")
 
-        # 可选：临时手动预览覆写（不写回 URL）
+        # 可选：临时手动预览覆写 & 多月份同步校验面板
         with st.expander(f"🔧 {selected_month} 目标数据源校验 / 临时预览覆写（只读同步，不写入链接）"):
             use_override = st.checkbox("启用临时手动覆写（仅当前页面预览）", value=False, key=f"override_chk_{selected_month}")
             if use_override:
@@ -701,23 +777,43 @@ try:
                     target_ai_traffic = st.number_input("🤖 Target AI Traffic", min_value=0, value=int(target_ai_traffic), step=50, key=f"ov_ai_{selected_month}")
                     src_ai_traffic = "临时覆写"
 
-            # 展示三个 CSV 表的自动同步状态，方便排查表头
+            # 展示三张目标表解析状态
             status_rows = []
             for label, key in [("SEO & GEO 销售额目标表 (D/P列)", "sales_geo"), ("月度流量目标表 (D列)", "traffic"), ("GEO 流量目标表 (D列)", "ai_traffic")]:
                 st_i = target_statuses.get(key, {})
                 status_rows.append({
                     "目标表": label,
                     "同步状态": "✅ 成功" if st_i.get("ok") else f"⚠️ 失败: {st_i.get('error')}",
-                    "匹配 ES 月份行数": st_i.get("rows_matched", 0),
+                    "解析月份数": st_i.get("rows_matched", 0),
                     "表头预览": " // ".join(st_i.get("sample_headers", []))[:120]
                 })
             st.dataframe(pd.DataFrame(status_rows), use_container_width=True, hide_index=True)
+
+            # 展示已从 Google Sheets 成功解析到的各月 ES 目标明细
+            if sheet_targets:
+                parsed_preview = []
+                for ym in sorted(sheet_targets.keys(), reverse=True):
+                    t_m = sheet_targets.get(ym, {})
+                    a_m = sheet_actuals.get(ym, {})
+                    parsed_preview.append({
+                        "月份": ym,
+                        "SEO销售额目标(D)": t_m.get("sales", 0.0),
+                        "SEO流量目标(D)": t_m.get("traffic", 0.0),
+                        "GEO销售额目标(P)": t_m.get("geo_sales", 0.0) if ym >= GEO_START_MONTH else 0.0,
+                        "GEO流量目标(D)": t_m.get("ai_traffic", 0.0) if ym >= GEO_START_MONTH else 0.0,
+                        "表内实际销售额": a_m.get("sales", None),
+                        "表内实际流量": a_m.get("traffic", None),
+                    })
+                st.caption("📋 已从三张 Google Sheets 实时解析的 ES 月度目标明细：")
+                st.dataframe(pd.DataFrame(parsed_preview), use_container_width=True, hide_index=True)
 
         def source_badge(src_text):
             if src_text == "Google Sheets":
                 return '<span class="source-tag source-sheet">Sheet 自动同步</span>'
             if src_text == "临时覆写":
                 return '<span class="source-tag source-override">临时预览</span>'
+            if src_text in ("11月起设立", "未设置"):
+                return f'<span class="source-tag source-none">{src_text}</span>'
             return f'<span class="source-tag source-fallback">{src_text}</span>'
 
         st.markdown(f"""
@@ -730,20 +826,16 @@ try:
         </div>
         """, unsafe_allow_html=True)
 
-        pct_sales = (sel_sales / target_sales) * 100 if target_sales > 0 else 0
-        pct_traffic = (sel_traffic / target_traffic) * 100 if target_traffic > 0 else 0
-        pct_geo_sales = (sel_geo_sales / target_geo_sales) * 100 if target_geo_sales > 0 else 0
-        pct_ai_traffic = (sel_ai_traffic / target_ai_traffic) * 100 if target_ai_traffic > 0 else 0
+        def calc_progress(actual, target):
+            if target <= 0:
+                return 0.0, "—", 0.0
+            pct = (actual / target) * 100
+            return min(pct, 100.0), f"{pct:.1f}%", max(0.0, target - actual)
 
-        bar_sales = min(pct_sales, 100.0)
-        bar_traffic = min(pct_traffic, 100.0)
-        bar_geo_sales = min(pct_geo_sales, 100.0)
-        bar_ai_traffic = min(pct_ai_traffic, 100.0)
-
-        gap_sales = max(0.0, target_sales - sel_sales)
-        gap_traffic = max(0.0, target_traffic - sel_traffic)
-        gap_geo_sales = max(0.0, target_geo_sales - sel_geo_sales)
-        gap_ai_traffic = max(0.0, target_ai_traffic - sel_ai_traffic)
+        bar_sales, lbl_sales, gap_sales = calc_progress(sel_sales, target_sales)
+        bar_traffic, lbl_traffic, gap_traffic = calc_progress(sel_traffic, target_traffic)
+        bar_geo_sales, lbl_geo_sales, gap_geo_sales = calc_progress(sel_geo_sales, target_geo_sales)
+        bar_ai_traffic, lbl_ai_traffic, gap_ai_traffic = calc_progress(sel_ai_traffic, target_ai_traffic)
 
         col1, col2 = st.columns(2)
         with col1:
@@ -762,7 +854,7 @@ try:
                     <span class="rocket-icon">🎯</span>
                 </div>
                 <div style="text-align: right; margin-top: 16px;">
-                    <span style="color: #FF6475; font-weight: 800; font-size: 18px;">{pct_sales:.1f}%</span>
+                    <span style="color: #FF6475; font-weight: 800; font-size: 18px;">{lbl_sales}</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -783,7 +875,7 @@ try:
                     <span class="rocket-icon">⚡</span>
                 </div>
                 <div style="text-align: right; margin-top: 16px;">
-                    <span style="color: #42D2E6; font-weight: 800; font-size: 18px;">{pct_traffic:.1f}%</span>
+                    <span style="color: #42D2E6; font-weight: 800; font-size: 18px;">{lbl_traffic}</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -805,7 +897,7 @@ try:
                     <span class="rocket-icon">✨</span>
                 </div>
                 <div style="text-align: right; margin-top: 16px;">
-                    <span style="color: #7C3AED; font-weight: 800; font-size: 18px;">{pct_geo_sales:.1f}%</span>
+                    <span style="color: #7C3AED; font-weight: 800; font-size: 18px;">{lbl_geo_sales}</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -826,7 +918,7 @@ try:
                     <span class="rocket-icon">🤖</span>
                 </div>
                 <div style="text-align: right; margin-top: 16px;">
-                    <span style="color: #FFB000; font-weight: 800; font-size: 18px;">{pct_ai_traffic:.1f}%</span>
+                    <span style="color: #FFB000; font-weight: 800; font-size: 18px;">{lbl_ai_traffic}</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -865,7 +957,6 @@ try:
             st.warning("⚠️ 起始日期晚于结束日期，已自动为您互换区间计算。")
             mtd_start, mtd_end = mtd_end, mtd_start
 
-        # 自动对齐上月同期与去年同期（同日区间，天数不足自动取月末最后一天）
         lm_start = shift_months(mtd_start, -1)
         lm_end = shift_months(mtd_end, -1)
         ly_start = shift_months(mtd_start, -12)
