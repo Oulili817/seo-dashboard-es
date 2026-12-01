@@ -3,8 +3,10 @@ import pandas as pd
 from datetime import datetime, date, timedelta
 import calendar
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import json
 import os
+import re
 
 # ==========================================
 # 0. 页面基础设置与 顶级 SaaS 视觉风格注入
@@ -72,6 +74,22 @@ st.markdown("""
     .box-value-dark { font-size: 30px; font-weight: 700; color: #2D235C; margin: 0; display: flex; align-items: baseline; justify-content: flex-start; } 
     .box-value-white { font-size: 30px; font-weight: 700; color: #ffffff; margin: 0; }
     .compare-date-str { font-size: 12px; color: #8E8CA7; font-weight: normal; margin-left: 8px; }
+
+    .target-pill-bar {
+        display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0 22px 0;
+    }
+    .target-pill {
+        background-color: #ffffff; border: 1px solid #E2E8F0; border-radius: 16px;
+        padding: 10px 18px; font-size: 13px; font-weight: 600; color: #475569;
+        box-shadow: 0 4px 10px rgba(15, 23, 42, 0.04); display: inline-flex; align-items: center; gap: 8px;
+    }
+    .target-pill strong { color: #2D235C; font-size: 14px; }
+    .source-tag {
+        font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    }
+    .source-sheet { background: #F0FDF4; color: #16A34A; }
+    .source-fallback { background: #FFF6E5; color: #D97706; }
+    .source-override { background: #F1F0F7; color: #7C3AED; }
     
     .wk-table { width: 100%; border-collapse: collapse; font-family: 'Poppins', 'Segoe UI', sans-serif; background: #fff; border-radius: 12px; overflow: hidden; }
     .wk-table th { background-color: #F8FAFC; padding: 14px 16px; border: 1px solid #E2E8F0; text-align: center; color: #475569; font-weight: 600; font-size: 14px; }
@@ -108,12 +126,16 @@ if not st.session_state["authenticated"]:
         st.markdown('</div>', unsafe_allow_html=True)
     st.stop()
 
-from plotly.subplots import make_subplots
-
-def hex_to_rgba(hex_color, alpha=0.1):
-    hex_color = hex_color.lstrip('#')
-    r, g, b = tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
-    return f'rgba({r}, {g}, {b}, {alpha})'
+# ==========================================
+# 0.2 本地兜底目标配置 (网络异常或表中某月尚未填写时平滑回退)
+# ==========================================
+FALLBACK_MONTHLY_TARGETS = {
+    "2026-09": {"sales": 4500.0, "traffic": 6500, "geo_sales": 600.0,  "ai_traffic": 500},
+    "2026-10": {"sales": 5500.0, "traffic": 7500, "geo_sales": 800.0,  "ai_traffic": 600},
+    "2026-11": {"sales": 6500.0, "traffic": 8500, "geo_sales": 1200.0, "ai_traffic": 800},
+    "2026-12": {"sales": 7000.0, "traffic": 9000, "geo_sales": 1500.0, "ai_traffic": 1000},
+    "_default": {"sales": 3000.0, "traffic": 6100, "geo_sales": 500.0, "ai_traffic": 500},
+}
 
 # ==========================================
 # 1. 核心数据统一抓取区
@@ -123,9 +145,241 @@ GSC_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTzi-PSTqsbOE_3Gm
 SUPERSET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTzi-PSTqsbOE_3GmT9xOU-2UNiXhlUYeW118jPq4pFBY3arsMbVtIr1BAMbv5qYL3BFmKqzcb5vBAO/pub?gid=1272454464&single=true&output=csv"
 AI_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTzi-PSTqsbOE_3GmT9xOU-2UNiXhlUYeW118jPq4pFBY3arsMbVtIr1BAMbv5qYL3BFmKqzcb5vBAO/pub?gid=779297131&single=true&output=csv"
 
+# 三个月度目标表 CSV 数据源（仅读取 ES 站）
+TARGET_SALES_GEO_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1053374360&single=true&output=csv"
+TARGET_TRAFFIC_URL   = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1412442572&single=true&output=csv"
+TARGET_AI_TRAFFIC_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1422984365&single=true&output=csv"
+
+def hex_to_rgba(hex_color, alpha=0.1):
+    hex_color = hex_color.lstrip('#')
+    r, g, b = tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
+    return f'rgba({r}, {g}, {b}, {alpha})'
+
+def ensure_csv_url(url):
+    clean = url.replace("/pubhtml", "/pub")
+    if "output=csv" not in clean:
+        sep = "&" if "?" in clean else "?"
+        clean = f"{clean}{sep}output=csv"
+    return f"{clean}&_t={int(datetime.now().timestamp())}"
+
+def shift_months(d, months):
+    """自然月精准位移：若目标月天数不足（如 2 月 28/29 日），自动截断至该月最后一天"""
+    total_months = (d.year * 12 + (d.month - 1)) + months
+    new_year = total_months // 12
+    new_month = (total_months % 12) + 1
+    new_day = min(d.day, calendar.monthrange(new_year, new_month)[1])
+    return date(new_year, new_month, new_day)
+
+def parse_clean_number(val):
+    if pd.isna(val):
+        return None
+    s = str(val).strip()
+    if s == '' or s.lower() in ['nan', 'none', '-', '--', '#n/a', '#div/0!', '#value!', '#ref!']:
+        return None
+    s = re.sub(r'[$€£¥,\s%]', '', s)
+    try:
+        return float(s)
+    except:
+        return None
+
+def parse_month_key(val, year_hint=None):
+    """将常见月份格式统一解析为 YYYY-MM"""
+    if pd.isna(val):
+        return None
+    s = str(val).strip()
+    if not s or s.lower() == 'nan':
+        return None
+    # 1) YYYY-MM / YYYY/M / YYYY年M月 / YYYY-MM-DD / YYYY/M/D
+    m = re.match(r'^(\d{4})\s*[-/.年]\s*(\d{1,2})(?:\s*[-/.月日]|\s|$)', s)
+    if m:
+        yr, mo = int(m.group(1)), int(m.group(2))
+        if 2000 <= yr <= 2100 and 1 <= mo <= 12:
+            return f"{yr:04d}-{mo:02d}"
+    # 2) YYYYMM（如 202611）
+    m = re.match(r'^(20\d{2})(0[1-9]|1[0-2])$', s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    # 3) M月（如 11月），依赖 year_hint
+    m = re.match(r'^(\d{1,2})\s*月$', s)
+    if m:
+        mo = int(m.group(1))
+        if 1 <= mo <= 12 and year_hint:
+            return f"{int(year_hint):04d}-{mo:02d}"
+    # 4) 英文月份（如 Nov 2026 / 2026-Nov）
+    if re.search(r'[a-zA-Z]{3}', s) and re.search(r'\d{2,4}', s):
+        dt = pd.to_datetime(s, errors='coerce')
+        if pd.notna(dt):
+            return f"{dt.year:04d}-{dt.month:02d}"
+    return None
+
+def detect_site_in_text(text):
+    """识别单元格中的站点标签：返回 'ES'、'OTHER'、'SUMMARY' 或 None"""
+    if pd.isna(text):
+        return None
+    s = str(text).strip()
+    if not s or len(s) > 35:
+        return None
+    low = s.lower()
+    if any(k in low for k in ['总计', '合计', '汇总', '小计', 'grand total', 'total']):
+        return 'SUMMARY'
+    if re.search(r'(^|[^a-z])es([^a-z]|$)', low) or '西班牙' in low or '西语' in low or re.search(r'(^|[^a-z])spain([^a-z]|$)', low):
+        return 'ES'
+    other_codes = r'(^|[^a-z])(fr|de|it|jp|uk|us|nl|pl|pt|ca|au|mx|br|se|dk|be|ch|at|eu)([^a-z]|$)'
+    other_cn = ['法国', '法语', '德国', '德语', '意大利', '意语', '日本', '日语', '英国', '美国', '英语', '荷兰', '荷语', '波兰', '波语', '葡萄牙', '葡语']
+    if re.search(other_codes, low) or any(k in low for k in other_cn):
+        return 'OTHER'
+    return None
+
+def parse_single_target_csv(url, col_idx_map, default_year):
+    """
+    通用 ES 站点目标 CSV 解析器：
+    - col_idx_map: {目标字段名: 列索引}, 如 {'sales': 3, 'geo_sales': 15} (D=3, P=15)
+    - 兼容 A/B/C 列任意组合存放月份与站点，并自动处理 Google Sheets 合并单元格
+    """
+    parsed = {}
+    status = {"ok": False, "rows_matched": 0, "error": None, "sample_headers": []}
+    try:
+        df = pd.read_csv(ensure_csv_url(url), header=None)
+        if df.empty:
+            status["error"] = "CSV 内容为空"
+            return parsed, status
+
+        # 记录前 2 行表头预览供排查
+        for r_i in range(min(2, len(df))):
+            row_preview = [f"{chr(65+c) if c < 26 else c}:{str(df.iloc[r_i, c]).strip()}" for c in range(min(18, df.shape[1])) if pd.notna(df.iloc[r_i, c]) and str(df.iloc[r_i, c]).strip() != '']
+            if row_preview:
+                status["sample_headers"].append(" | ".join(row_preview[:10]))
+
+        # 从前 3 行中探测可能存在的“月份列”和“站点列”
+        scan_cols = [c for c in [0, 1, 2] if c < df.shape[1]]
+        for r_i in range(min(3, len(df))):
+            for c_i in range(df.shape[1]):
+                if c_i in col_idx_map.values():
+                    continue
+                cell = str(df.iloc[r_i, c_i]).strip().lower()
+                if any(k in cell for k in ['站点', '国家', '语种', '语言', 'site', 'country', 'market', '月份', '日期', '时间', 'month', 'date']):
+                    if c_i not in scan_cols:
+                        scan_cols.append(c_i)
+
+        last_year = default_year
+        last_month = None
+        last_site = None
+        fallback_no_month = {}
+
+        for r_i in range(len(df)):
+            row = df.iloc[r_i]
+            row_month = None
+            row_site = None
+            is_summary = False
+            has_id_text = False
+
+            for c_i in scan_cols:
+                val = row.iloc[c_i]
+                if pd.isna(val) or str(val).strip() == '':
+                    continue
+                s = str(val).strip()
+                has_id_text = True
+
+                # 独立年份单元格（如 2026 / 2026年）
+                m_yr = re.match(r'^(20\d{2})\s*年?$', s)
+                if m_yr:
+                    last_year = int(m_yr.group(1))
+                    continue
+
+                if row_month is None:
+                    mk = parse_month_key(s, year_hint=last_year)
+                    if mk:
+                        row_month = mk
+                        last_year = int(mk[:4])
+                        continue
+
+                site_tag = detect_site_in_text(s)
+                if site_tag == 'SUMMARY':
+                    is_summary = True
+                elif site_tag in ('ES', 'OTHER') and row_site is None:
+                    row_site = site_tag
+
+            if is_summary:
+                last_site = None
+                continue
+
+            if not has_id_text:
+                continue
+
+            # 合并单元格向下继承逻辑
+            if row_month is not None:
+                effective_month = row_month
+                last_month = row_month
+            elif row_site is not None:
+                effective_month = last_month
+            else:
+                effective_month = None
+
+            if row_site is not None:
+                effective_site = row_site
+                last_site = row_site
+            elif row_month is not None:
+                effective_site = last_site
+            else:
+                effective_site = None
+
+            if effective_site != 'ES':
+                continue
+
+            # 提取指定列（D 列 / P 列）的数值
+            extracted = {}
+            for field_name, col_idx in col_idx_map.items():
+                if col_idx < df.shape[1]:
+                    num = parse_clean_number(row.iloc[col_idx])
+                    if num is not None:
+                        extracted[field_name] = num
+
+            if not extracted:
+                continue
+
+            if effective_month:
+                if effective_month not in parsed:
+                    parsed[effective_month] = {}
+                for k, v in extracted.items():
+                    if k not in parsed[effective_month] or parsed[effective_month][k] == 0:
+                        parsed[effective_month][k] = v
+                status["rows_matched"] += 1
+            else:
+                fallback_no_month.update(extracted)
+
+        if not parsed and fallback_no_month:
+            parsed["_no_month"] = fallback_no_month
+            status["rows_matched"] = 1
+
+        status["ok"] = True
+    except Exception as e:
+        status["error"] = str(e)
+    return parsed, status
+
+@st.cache_data(ttl=600)
+def load_all_targets(sales_geo_url, traffic_url, ai_traffic_url, default_year):
+    """合并三个 Google Sheets 目标表的 ES 月度目标"""
+    merged = {}
+    statuses = {}
+
+    sources = [
+        ("sales_geo", sales_geo_url, {"sales": 3, "geo_sales": 15}),  # D 列 & P 列
+        ("traffic",   traffic_url,   {"traffic": 3}),                 # D 列
+        ("ai_traffic", ai_traffic_url, {"ai_traffic": 3}),            # D 列
+    ]
+
+    for name, url, col_map in sources:
+        data, st_info = parse_single_target_csv(url, col_map, default_year)
+        statuses[name] = st_info
+        for m_key, vals in data.items():
+            if m_key not in merged:
+                merged[m_key] = {}
+            merged[m_key].update(vals)
+
+    return merged, statuses
+
 @st.cache_data(ttl=600)
 def load_and_clean_data(url):
-    import re
     bust_url = f"{url}&_t={int(datetime.now().timestamp())}"
     df_raw = pd.read_csv(bust_url, header=None)
 
@@ -237,7 +491,6 @@ def load_ai_data(url):
     bust_url = f"{url}&_t={int(datetime.now().timestamp())}"
     df_raw = pd.read_csv(bust_url, header=None)
     
-    first_row_str = " ".join([str(x) for x in df_raw.iloc[0].values]).lower()
     second_row_str = " ".join([str(x) for x in df_raw.iloc[1].values]).lower() if len(df_raw) > 1 else ""
     
     if 'date' in second_row_str or '时间' in second_row_str or 'clicks' in second_row_str or 'impressions' in second_row_str:
@@ -277,8 +530,16 @@ def norm_cat(s):
     return str(s).lower().replace(" ", "").replace("（", "(").replace("）", ")").strip()
 
 try:
-    with st.spinner('🚀 同步大盘、GSC 与 AI 监控数据引擎中...'):
+    with st.spinner('🚀 同步大盘、月度目标、GSC 与 AI 监控数据引擎中...'):
+        today = datetime.now().date()
+        current_year, current_month = today.year, today.month
+        t_minus_2 = today - timedelta(days=2)
+
         df_es = load_and_clean_data(sheet_url)
+        sheet_targets, target_statuses = load_all_targets(
+            TARGET_SALES_GEO_URL, TARGET_TRAFFIC_URL, TARGET_AI_TRAFFIC_URL, t_minus_2.year
+        )
+
         try: df_gsc = load_gsc_data(GSC_CSV_URL)
         except: df_gsc = pd.DataFrame() 
         
@@ -288,16 +549,13 @@ try:
         try: df_ai = load_ai_data(AI_CSV_URL)
         except: df_ai = pd.DataFrame()
 
-        today = datetime.now().date()
-        current_year, current_month = today.year, today.month
-
         # ==========================================
-        # 2. 界面绘制 & 目标配置 
+        # 2. 界面绘制 & 数据同步按钮
         # ==========================================
         st.markdown(f"""
         <div class="welcome-banner">
             <h1>Hola, SEO Team!</h1>
-            <p>Welcome back to Spain (ES) Global Dashboard • Syncing to real-time Date: {today.strftime('%Y-%m-%d')}</p>
+            <p>Welcome back to Spain (ES) Global Dashboard • Syncing to real-time Date: {today.strftime('%Y-%m-%d')} (T-2 Anchor: {t_minus_2.strftime('%Y-%m-%d')})</p>
         </div>
         """, unsafe_allow_html=True)
         
@@ -305,13 +563,14 @@ try:
         with col_btn:
             if st.button("🔄 Sync All Data"):
                 load_and_clean_data.clear()
+                load_all_targets.clear()
                 load_gsc_data.clear()
                 load_superset_data.clear()
                 load_ai_data.clear()
                 st.rerun()
 
         # ==========================================
-        # 3. 口径 A：大盘固定指标 
+        # 3. 口径 A：大盘日期映射与基础聚合函数
         # ==========================================
         date_mapping = {}
         for col in df_es.columns:
@@ -320,27 +579,9 @@ try:
                     dt = pd.to_datetime(col).date()
                     date_mapping[col] = dt
                 except: pass
-        
-        mtd_cols = [col for col, dt in date_mapping.items() if dt.year == current_year and dt.month == current_month and dt <= today]
-        curr_str = f"({current_month:02d}/01 - {current_month:02d}/{today.day:02d})"
-        
-        lm_year = current_year if current_month > 1 else current_year - 1
-        lm_month = current_month - 1 if current_month > 1 else 12
-        lm_day = min(today.day, calendar.monthrange(lm_year, lm_month)[1])
-        lm_str = f"({lm_year}/{lm_month:02d}/01 - {lm_month:02d}/{lm_day:02d})"
-        lm_start = date(lm_year, lm_month, 1)
-        lm_end = date(lm_year, lm_month, lm_day)
-        lm_cols = [col for col, dt in date_mapping.items() if lm_start <= dt <= lm_end]
-        
-        ly_year = current_year - 1
-        ly_day = min(today.day, calendar.monthrange(ly_year, current_month)[1])
-        ly_str = f"({ly_year}/{current_month:02d}/01 - {current_month:02d}/{ly_day:02d})"
-        ly_start = date(ly_year, current_month, 1)
-        ly_end = date(ly_year, current_month, ly_day)
-        ly_cols = [col for col, dt in date_mapping.items() if ly_start <= dt <= ly_end]
 
         def get_sum(metric_name, cols, is_currency=False):
-            target = metric_name.replace(' ', '').lower()
+            target = re.sub(r'\s+', '', metric_name).lower()
             data = df_es[df_es['Metric_Norm'] == target]
             if not data.empty and cols:
                 vals = data[cols].iloc[0].astype(str).str.replace(',', '', regex=False)
@@ -349,7 +590,7 @@ try:
             return 0.0
             
         def get_latest(metric_name, cols):
-            target = metric_name.replace(' ', '').lower()
+            target = re.sub(r'\s+', '', metric_name).lower()
             data = df_es[df_es['Metric_Norm'] == target]
             if not data.empty and cols:
                 vals = data[cols].iloc[0].replace(['None', 'nan', '', '#DIV/0!'], pd.NA).dropna()
@@ -371,103 +612,157 @@ try:
                         return temp_df[col].sum()
             return 0
 
-        mtd_sales = get_sum('Superset SEO销售额', mtd_cols, True)
-        mtd_traffic = get_sum('SEO流量', mtd_cols)
-        real_lm_sales = get_sum('Superset SEO销售额', lm_cols, True)
-        real_ly_sales = get_sum('Superset SEO销售额', ly_cols, True)
-        real_lm_traffic = get_sum('SEO流量', lm_cols)
-        real_ly_traffic = get_sum('SEO流量', ly_cols)
+        # ==========================================
+        # 3.1 Target Achievement（自动读取目标 CSV + 月份切换 + 本地兜底）
+        # ==========================================
+        default_target_month = f"{t_minus_2.year:04d}-{t_minus_2.month:02d}"
 
-        # 🔥 新增：Superset GEO销售额 与 AI Assistant 流量 的 MTD 同环比数据
-        mtd_geo_sales = get_sum('Superset GEO销售额', mtd_cols, True)
-        real_lm_geo_sales = get_sum('Superset GEO销售额', lm_cols, True)
-        real_ly_geo_sales = get_sum('Superset GEO销售额', ly_cols, True)
+        # 汇总所有可选月份（倒序排列，最新月份在前）
+        month_set = {default_target_month}
+        for dt in date_mapping.values():
+            if dt <= today:
+                month_set.add(f"{dt.year:04d}-{dt.month:02d}")
+        for mk in sheet_targets.keys():
+            if re.match(r'^\d{4}-\d{2}$', mk):
+                month_set.add(mk)
+        for mk in FALLBACK_MONTHLY_TARGETS.keys():
+            if re.match(r'^\d{4}-\d{2}$', mk):
+                month_set.add(mk)
+        available_months = sorted(list(month_set), reverse=True)
 
-        mtd_ai_traffic = get_sum('AI Assistant 流量', mtd_cols)
-        real_lm_ai_traffic = get_sum('AI Assistant 流量', lm_cols)
-        real_ly_ai_traffic = get_sum('AI Assistant 流量', ly_cols)
+        if "target_month_sel" not in st.session_state or st.session_state["target_month_sel"] not in available_months:
+            st.session_state["target_month_sel"] = default_target_month
 
-        # ================== GSC 专属的 T-2 延迟对比逻辑 ==================
-        gsc_mtd_end = max(date(current_year, current_month, 1), today - timedelta(days=2))
-        gsc_day = gsc_mtd_end.day
+        def shift_target_month(delta_idx):
+            curr_idx = available_months.index(st.session_state["target_month_sel"])
+            new_idx = max(0, min(len(available_months) - 1, curr_idx + delta_idx))
+            st.session_state["target_month_sel"] = available_months[new_idx]
 
-        gsc_lm_year = current_year if current_month > 1 else current_year - 1
-        gsc_lm_month = current_month - 1 if current_month > 1 else 12
-        gsc_lm_end_day = min(gsc_day, calendar.monthrange(gsc_lm_year, gsc_lm_month)[1])
-        gsc_lm_end = date(gsc_lm_year, gsc_lm_month, gsc_lm_end_day)
+        def reset_target_month():
+            st.session_state["target_month_sel"] = default_target_month
 
-        gsc_ly_year = current_year - 1
-        gsc_ly_end_day = min(gsc_day, calendar.monthrange(gsc_ly_year, current_month)[1])
-        gsc_ly_end = date(gsc_ly_year, current_month, gsc_ly_end_day)
+        ta_head1, ta_head2 = st.columns([2, 3])
+        with ta_head1:
+            st.markdown('<div class="flex-center" style="margin:20px 0 8px 0;"><div class="icon-square bg-orange"><i class="fa-solid fa-bullseye"></i></div><h3 class="text-main" style="margin:0; font-size:22px;">Target Achievement</h3></div>', unsafe_allow_html=True)
+        with ta_head2:
+            st.markdown('<div style="height:18px;"></div>', unsafe_allow_html=True)
+            m_c1, m_c2, m_c3, m_c4 = st.columns([1, 1.8, 1, 1.2])
+            with m_c1:
+                st.button("◀ 上个月", on_click=shift_target_month, args=(1,), use_container_width=True, key="btn_prev_month")
+            with m_c2:
+                selected_month = st.selectbox("选择目标月份", available_months, key="target_month_sel", label_visibility="collapsed")
+            with m_c3:
+                st.button("下个月 ▶", on_click=shift_target_month, args=(-1,), use_container_width=True, key="btn_next_month")
+            with m_c4:
+                st.button("默认 T-2 月", on_click=reset_target_month, use_container_width=True, key="btn_reset_month")
 
-        # 🔥 生成 GSC 专属的 T-2 格式化时间标签 UI (修正此处)
-        gsc_curr_str = f"({current_month:02d}/01 - {current_month:02d}/{gsc_day:02d})"
-        gsc_lm_str = f"({gsc_lm_year}/{gsc_lm_month:02d}/01 - {gsc_lm_month:02d}/{gsc_lm_end_day:02d})"
-        gsc_ly_str = f"({gsc_ly_year}/{current_month:02d}/01 - {current_month:02d}/{gsc_ly_end_day:02d})"
+        sel_y, sel_m = map(int, selected_month.split("-"))
+        sel_last_day = calendar.monthrange(sel_y, sel_m)[1]
+        sel_month_start = date(sel_y, sel_m, 1)
+        sel_month_end = min(date(sel_y, sel_m, sel_last_day), today) if (sel_y == current_year and sel_m == current_month) else date(sel_y, sel_m, sel_last_day)
 
-        mtd_start_date = date(current_year, current_month, 1)
-        target_gsc_cat = '点击(非品牌词非Blog非utm)'
-        
-        mtd_gsc_clicks = get_gsc_sum(df_gsc, target_gsc_cat, 'clicks', mtd_start_date, gsc_mtd_end)
-        real_lm_gsc_clicks = get_gsc_sum(df_gsc, target_gsc_cat, 'clicks', lm_start, gsc_lm_end)
-        real_ly_gsc_clicks = get_gsc_sum(df_gsc, target_gsc_cat, 'clicks', ly_start, gsc_ly_end)
-        
-        mtd_gsc_imp = get_gsc_sum(df_gsc, target_gsc_cat, 'impressions', mtd_start_date, gsc_mtd_end)
-        real_lm_gsc_imp = get_gsc_sum(df_gsc, target_gsc_cat, 'impressions', lm_start, gsc_lm_end)
-        real_ly_gsc_imp = get_gsc_sum(df_gsc, target_gsc_cat, 'impressions', ly_start, gsc_ly_end)
+        # 按所选自然月汇总实际业绩
+        sel_month_cols = [col for col, dt in date_mapping.items() if sel_month_start <= dt <= sel_month_end]
+        sel_sales = get_sum('Superset SEO销售额', sel_month_cols, True)
+        sel_traffic = get_sum('SEO流量', sel_month_cols)
+        sel_geo_sales = get_sum('Superset GEO销售额', sel_month_cols, True)
+        sel_ai_traffic = get_sum('AI Assistant 流量', sel_month_cols)
 
-        # 3.1 目标达成 (URL 参数永久保存配置，含新增 GEO 指标)
-        st.markdown('<div class="flex-center" style="margin:20px 0;"><div class="icon-square bg-orange"><i class="fa-solid fa-bullseye"></i></div><h3 class="text-main" style="margin:0; font-size:22px;">Target Achievement</h3></div>', unsafe_allow_html=True)
-        st.caption("💡 设定目标后，数值会自动存入网页链接中。**请将设定好目标的网页加入收藏夹（书签）**，下次直接打开就不会丢失啦！")
+        # 解析所选月份的目标值（优先级：Google Sheets 实时数据 > 本地同月兜底 > 本地默认兜底）
+        def resolve_target_value(field_key):
+            if selected_month in sheet_targets and field_key in sheet_targets[selected_month]:
+                return float(sheet_targets[selected_month][field_key]), "Google Sheets"
+            if "_no_month" in sheet_targets and field_key in sheet_targets["_no_month"] and selected_month == default_target_month:
+                return float(sheet_targets["_no_month"][field_key]), "Google Sheets"
+            if selected_month in FALLBACK_MONTHLY_TARGETS and field_key in FALLBACK_MONTHLY_TARGETS[selected_month]:
+                return float(FALLBACK_MONTHLY_TARGETS[selected_month][field_key]), "本地兜底"
+            return float(FALLBACK_MONTHLY_TARGETS["_default"][field_key]), "本地默认"
 
-        saved_sales = float(st.query_params.get("sales", 3000.0))
-        saved_traffic = int(st.query_params.get("traffic", 6100))
-        saved_geo_sales = float(st.query_params.get("geo_sales", 500.0))
-        saved_ai_traffic = int(st.query_params.get("ai_traffic", 500))
-        
-        t_col1, t_col2, t_col3, t_col4 = st.columns(4)
-        with t_col1:
-            target_sales = st.number_input("🎯 Target Sales ($)", min_value=0.0, value=saved_sales, step=100.0)
-        with t_col2:
-            target_traffic = st.number_input("⚡ Target Traffic", min_value=0, value=saved_traffic, step=100)
-        with t_col3:
-            target_geo_sales = st.number_input("✨ Target GEO Sales ($)", min_value=0.0, value=saved_geo_sales, step=50.0)
-        with t_col4:
-            target_ai_traffic = st.number_input("🤖 Target AI Traffic", min_value=0, value=saved_ai_traffic, step=50)
+        target_sales, src_sales = resolve_target_value("sales")
+        target_traffic, src_traffic = resolve_target_value("traffic")
+        target_geo_sales, src_geo_sales = resolve_target_value("geo_sales")
+        target_ai_traffic, src_ai_traffic = resolve_target_value("ai_traffic")
 
-        st.query_params["sales"] = target_sales
-        st.query_params["traffic"] = target_traffic
-        st.query_params["geo_sales"] = target_geo_sales
-        st.query_params["ai_traffic"] = target_ai_traffic
+        # 可选：临时手动预览覆写（不写回 URL）
+        with st.expander(f"🔧 {selected_month} 目标数据源校验 / 临时预览覆写（只读同步，不写入链接）"):
+            use_override = st.checkbox("启用临时手动覆写（仅当前页面预览）", value=False, key=f"override_chk_{selected_month}")
+            if use_override:
+                ov1, ov2, ov3, ov4 = st.columns(4)
+                with ov1:
+                    target_sales = st.number_input("🎯 Target Sales ($)", min_value=0.0, value=float(target_sales), step=100.0, key=f"ov_sales_{selected_month}")
+                    src_sales = "临时覆写"
+                with ov2:
+                    target_traffic = st.number_input("⚡ Target Traffic", min_value=0, value=int(target_traffic), step=100, key=f"ov_traf_{selected_month}")
+                    src_traffic = "临时覆写"
+                with ov3:
+                    target_geo_sales = st.number_input("✨ Target GEO Sales ($)", min_value=0.0, value=float(target_geo_sales), step=50.0, key=f"ov_geo_{selected_month}")
+                    src_geo_sales = "临时覆写"
+                with ov4:
+                    target_ai_traffic = st.number_input("🤖 Target AI Traffic", min_value=0, value=int(target_ai_traffic), step=50, key=f"ov_ai_{selected_month}")
+                    src_ai_traffic = "临时覆写"
 
-        prog_sales = min(mtd_sales / target_sales, 1.0) if target_sales > 0 else 0
-        prog_traffic = min(mtd_traffic / target_traffic, 1.0) if target_traffic > 0 else 0
-        gap_sales = max(0, target_sales - mtd_sales)
-        gap_traffic = max(0, target_traffic - mtd_traffic)
+            # 展示三个 CSV 表的自动同步状态，方便排查表头
+            status_rows = []
+            for label, key in [("SEO & GEO 销售额目标表 (D/P列)", "sales_geo"), ("月度流量目标表 (D列)", "traffic"), ("GEO 流量目标表 (D列)", "ai_traffic")]:
+                st_i = target_statuses.get(key, {})
+                status_rows.append({
+                    "目标表": label,
+                    "同步状态": "✅ 成功" if st_i.get("ok") else f"⚠️ 失败: {st_i.get('error')}",
+                    "匹配 ES 月份行数": st_i.get("rows_matched", 0),
+                    "表头预览": " // ".join(st_i.get("sample_headers", []))[:120]
+                })
+            st.dataframe(pd.DataFrame(status_rows), use_container_width=True, hide_index=True)
 
-        prog_geo_sales = min(mtd_geo_sales / target_geo_sales, 1.0) if target_geo_sales > 0 else 0
-        prog_ai_traffic = min(mtd_ai_traffic / target_ai_traffic, 1.0) if target_ai_traffic > 0 else 0
-        gap_geo_sales = max(0, target_geo_sales - mtd_geo_sales)
-        gap_ai_traffic = max(0, target_ai_traffic - mtd_ai_traffic)
+        def source_badge(src_text):
+            if src_text == "Google Sheets":
+                return '<span class="source-tag source-sheet">Sheet 自动同步</span>'
+            if src_text == "临时覆写":
+                return '<span class="source-tag source-override">临时预览</span>'
+            return f'<span class="source-tag source-fallback">{src_text}</span>'
+
+        st.markdown(f"""
+        <div class="target-pill-bar">
+            <div class="target-pill">📅 统计月份：<strong>{selected_month}</strong> ({sel_month_start.strftime('%Y-%m-%d')} ~ {sel_month_end.strftime('%Y-%m-%d')})</div>
+            <div class="target-pill">🎯 Target Sales: <strong>$ {target_sales:,.2f}</strong> {source_badge(src_sales)}</div>
+            <div class="target-pill">⚡ Target Traffic: <strong>{target_traffic:,.0f}</strong> {source_badge(src_traffic)}</div>
+            <div class="target-pill">✨ Target GEO Sales: <strong>$ {target_geo_sales:,.2f}</strong> {source_badge(src_geo_sales)}</div>
+            <div class="target-pill">🤖 Target AI Traffic: <strong>{target_ai_traffic:,.0f}</strong> {source_badge(src_ai_traffic)}</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        pct_sales = (sel_sales / target_sales) * 100 if target_sales > 0 else 0
+        pct_traffic = (sel_traffic / target_traffic) * 100 if target_traffic > 0 else 0
+        pct_geo_sales = (sel_geo_sales / target_geo_sales) * 100 if target_geo_sales > 0 else 0
+        pct_ai_traffic = (sel_ai_traffic / target_ai_traffic) * 100 if target_ai_traffic > 0 else 0
+
+        bar_sales = min(pct_sales, 100.0)
+        bar_traffic = min(pct_traffic, 100.0)
+        bar_geo_sales = min(pct_geo_sales, 100.0)
+        bar_ai_traffic = min(pct_ai_traffic, 100.0)
+
+        gap_sales = max(0.0, target_sales - sel_sales)
+        gap_traffic = max(0.0, target_traffic - sel_traffic)
+        gap_geo_sales = max(0.0, target_geo_sales - sel_geo_sales)
+        gap_ai_traffic = max(0.0, target_ai_traffic - sel_ai_traffic)
 
         col1, col2 = st.columns(2)
         with col1:
             st.markdown(f"""
             <div class="soft-card">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px;">
-                    <div class="flex-center text-muted" style="font-size: 15px; font-weight: 500;"><i class="fa-solid fa-sack-dollar" style="color:#FF6475; margin-right:8px;"></i> Sales Progress</div>
+                    <div class="flex-center text-muted" style="font-size: 15px; font-weight: 500;"><i class="fa-solid fa-sack-dollar" style="color:#FF6475; margin-right:8px;"></i> Sales Progress ({selected_month})</div>
                     <div style="color: #FF6475; font-size: 14px; font-weight: 700;">Gap: $ {gap_sales:,.2f}</div>
                 </div>
                 <div style="margin-bottom: 28px; display: flex; align-items: baseline;">
-                    <span class="text-main" style="font-size: 38px; font-weight: 700;">$ {mtd_sales:,.2f}</span>
+                    <span class="text-main" style="font-size: 38px; font-weight: 700;">$ {sel_sales:,.2f}</span>
                     <span class="text-muted" style="font-size: 16px; margin-left: 8px;">/ $ {target_sales:,.2f}</span>
                 </div>
                 <div class="progress-track">
-                    <div class="progress-fill-red" style="width: {prog_sales*100}%;"></div>
+                    <div class="progress-fill-red" style="width: {bar_sales:.1f}%;"></div>
                     <span class="rocket-icon">🎯</span>
                 </div>
                 <div style="text-align: right; margin-top: 16px;">
-                    <span style="color: #FF6475; font-weight: 800; font-size: 18px;">{prog_sales*100:.1f}%</span>
+                    <span style="color: #FF6475; font-weight: 800; font-size: 18px;">{pct_sales:.1f}%</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -476,42 +771,41 @@ try:
             st.markdown(f"""
             <div class="soft-card">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px;">
-                    <div class="flex-center text-muted" style="font-size: 15px; font-weight: 500;"><i class="fa-solid fa-users" style="color:#42D2E6; margin-right:8px;"></i> Traffic Progress</div>
+                    <div class="flex-center text-muted" style="font-size: 15px; font-weight: 500;"><i class="fa-solid fa-users" style="color:#42D2E6; margin-right:8px;"></i> Traffic Progress ({selected_month})</div>
                     <div style="color: #42D2E6; font-size: 14px; font-weight: 700;">Gap: {gap_traffic:,.0f}</div>
                 </div>
                 <div style="margin-bottom: 28px; display: flex; align-items: baseline;">
-                    <span class="text-main" style="font-size: 38px; font-weight: 700;">{mtd_traffic:,.0f}</span>
+                    <span class="text-main" style="font-size: 38px; font-weight: 700;">{sel_traffic:,.0f}</span>
                     <span class="text-muted" style="font-size: 16px; margin-left: 8px;">/ {target_traffic:,.0f}</span>
                 </div>
                 <div class="progress-track">
-                    <div class="progress-fill-blue" style="width: {prog_traffic*100}%;"></div>
+                    <div class="progress-fill-blue" style="width: {bar_traffic:.1f}%;"></div>
                     <span class="rocket-icon">⚡</span>
                 </div>
                 <div style="text-align: right; margin-top: 16px;">
-                    <span style="color: #42D2E6; font-weight: 800; font-size: 18px;">{prog_traffic*100:.1f}%</span>
+                    <span style="color: #42D2E6; font-weight: 800; font-size: 18px;">{pct_traffic:.1f}%</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
 
-        # 🔥 新增：GEO 目标达成双卡片
         col3, col4 = st.columns(2)
         with col3:
             st.markdown(f"""
             <div class="soft-card">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px;">
-                    <div class="flex-center text-muted" style="font-size: 15px; font-weight: 500;"><i class="fa-solid fa-wand-magic-sparkles" style="color:#7C3AED; margin-right:8px;"></i> GEO Sales Progress (Superset)</div>
+                    <div class="flex-center text-muted" style="font-size: 15px; font-weight: 500;"><i class="fa-solid fa-wand-magic-sparkles" style="color:#7C3AED; margin-right:8px;"></i> GEO Sales Progress (Superset · {selected_month})</div>
                     <div style="color: #7C3AED; font-size: 14px; font-weight: 700;">Gap: $ {gap_geo_sales:,.2f}</div>
                 </div>
                 <div style="margin-bottom: 28px; display: flex; align-items: baseline;">
-                    <span class="text-main" style="font-size: 38px; font-weight: 700;">$ {mtd_geo_sales:,.2f}</span>
+                    <span class="text-main" style="font-size: 38px; font-weight: 700;">$ {sel_geo_sales:,.2f}</span>
                     <span class="text-muted" style="font-size: 16px; margin-left: 8px;">/ $ {target_geo_sales:,.2f}</span>
                 </div>
                 <div class="progress-track">
-                    <div class="progress-fill-purple" style="width: {prog_geo_sales*100}%;"></div>
+                    <div class="progress-fill-purple" style="width: {bar_geo_sales:.1f}%;"></div>
                     <span class="rocket-icon">✨</span>
                 </div>
                 <div style="text-align: right; margin-top: 16px;">
-                    <span style="color: #7C3AED; font-weight: 800; font-size: 18px;">{prog_geo_sales*100:.1f}%</span>
+                    <span style="color: #7C3AED; font-weight: 800; font-size: 18px;">{pct_geo_sales:.1f}%</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -520,177 +814,143 @@ try:
             st.markdown(f"""
             <div class="soft-card">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px;">
-                    <div class="flex-center text-muted" style="font-size: 15px; font-weight: 500;"><i class="fa-solid fa-robot" style="color:#FFB000; margin-right:8px;"></i> AI Assistant Traffic Progress</div>
+                    <div class="flex-center text-muted" style="font-size: 15px; font-weight: 500;"><i class="fa-solid fa-robot" style="color:#FFB000; margin-right:8px;"></i> AI Assistant Traffic Progress ({selected_month})</div>
                     <div style="color: #FFB000; font-size: 14px; font-weight: 700;">Gap: {gap_ai_traffic:,.0f}</div>
                 </div>
                 <div style="margin-bottom: 28px; display: flex; align-items: baseline;">
-                    <span class="text-main" style="font-size: 38px; font-weight: 700;">{mtd_ai_traffic:,.0f}</span>
+                    <span class="text-main" style="font-size: 38px; font-weight: 700;">{sel_ai_traffic:,.0f}</span>
                     <span class="text-muted" style="font-size: 16px; margin-left: 8px;">/ {target_ai_traffic:,.0f}</span>
                 </div>
                 <div class="progress-track">
-                    <div class="progress-fill-orange" style="width: {prog_ai_traffic*100}%;"></div>
+                    <div class="progress-fill-orange" style="width: {bar_ai_traffic:.1f}%;"></div>
                     <span class="rocket-icon">🤖</span>
                 </div>
                 <div style="text-align: right; margin-top: 16px;">
-                    <span style="color: #FFB000; font-weight: 800; font-size: 18px;">{prog_ai_traffic*100:.1f}%</span>
+                    <span style="color: #FFB000; font-weight: 800; font-size: 18px;">{pct_ai_traffic:.1f}%</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
 
-        st.markdown('<div class="flex-center" style="margin:30px 0 20px 0;"><div class="icon-square bg-purple"><i class="fa-solid fa-chart-simple"></i></div><h3 class="text-main" style="margin:0; font-size:22px;">MTD Monitoring</h3></div>', unsafe_allow_html=True)
-        def get_trend_ui(pct): return ("#FF6475" if pct < 0 else "#22C55E", "#FFF0F2" if pct < 0 else "#F0FDF4", "↓" if pct < 0 else "↑")
+        # ==========================================
+        # 3.2 MTD Monitoring（默认 T-2 所在月 + 自定义日期自动联动 MoM / YoY）
+        # ==========================================
+        default_mtd_end = t_minus_2
+        default_mtd_start = date(default_mtd_end.year, default_mtd_end.month, 1)
 
-        mom_sales_pct = ((mtd_sales - real_lm_sales) / real_lm_sales) * 100 if real_lm_sales else 0
-        yoy_sales_pct = ((mtd_sales - real_ly_sales) / real_ly_sales) * 100 if real_ly_sales else 0
-        mom_traf_pct = ((mtd_traffic - real_lm_traffic) / real_lm_traffic) * 100 if real_lm_traffic else 0
-        yoy_traf_pct = ((mtd_traffic - real_ly_traffic) / real_ly_traffic) * 100 if real_ly_traffic else 0
-        
-        mom_gsc_clicks_pct = ((mtd_gsc_clicks - real_lm_gsc_clicks) / real_lm_gsc_clicks) * 100 if real_lm_gsc_clicks else 0
-        yoy_gsc_clicks_pct = ((mtd_gsc_clicks - real_ly_gsc_clicks) / real_ly_gsc_clicks) * 100 if real_ly_gsc_clicks else 0
-        mom_gsc_imp_pct = ((mtd_gsc_imp - real_lm_gsc_imp) / real_lm_gsc_imp) * 100 if real_lm_gsc_imp else 0
-        yoy_gsc_imp_pct = ((mtd_gsc_imp - real_ly_gsc_imp) / real_ly_gsc_imp) * 100 if real_ly_gsc_imp else 0
+        if "mtd_start_input" not in st.session_state:
+            st.session_state["mtd_start_input"] = default_mtd_start
+        if "mtd_end_input" not in st.session_state:
+            st.session_state["mtd_end_input"] = default_mtd_end
 
-        # 🔥 新增：Superset GEO销售额 与 AI Assistant 流量 的同环比计算
-        mom_geo_sales_pct = ((mtd_geo_sales - real_lm_geo_sales) / real_lm_geo_sales) * 100 if real_lm_geo_sales else 0
-        yoy_geo_sales_pct = ((mtd_geo_sales - real_ly_geo_sales) / real_ly_geo_sales) * 100 if real_ly_geo_sales else 0
-        mom_ai_traf_pct = ((mtd_ai_traffic - real_lm_ai_traffic) / real_lm_ai_traffic) * 100 if real_lm_ai_traffic else 0
-        yoy_ai_traf_pct = ((mtd_ai_traffic - real_ly_ai_traffic) / real_ly_ai_traffic) * 100 if real_ly_ai_traffic else 0
+        def reset_mtd_dates():
+            st.session_state["mtd_start_input"] = default_mtd_start
+            st.session_state["mtd_end_input"] = default_mtd_end
 
-        c1_m, bg1_m, arr1_m = get_trend_ui(mom_sales_pct)
-        c1_y, bg1_y, arr1_y = get_trend_ui(yoy_sales_pct)
-        c2_m, bg2_m, arr2_m = get_trend_ui(mom_traf_pct)
-        c2_y, bg2_y, arr2_y = get_trend_ui(yoy_traf_pct)
-        c3_m, bg3_m, arr3_m = get_trend_ui(mom_gsc_clicks_pct)
-        c3_y, bg3_y, arr3_y = get_trend_ui(yoy_gsc_clicks_pct)
-        c4_m, bg4_m, arr4_m = get_trend_ui(mom_gsc_imp_pct)
-        c4_y, bg4_y, arr4_y = get_trend_ui(yoy_gsc_imp_pct)
-        c5_m, bg5_m, arr5_m = get_trend_ui(mom_geo_sales_pct)
-        c5_y, bg5_y, arr5_y = get_trend_ui(yoy_geo_sales_pct)
-        c6_m, bg6_m, arr6_m = get_trend_ui(mom_ai_traf_pct)
-        c6_y, bg6_y, arr6_y = get_trend_ui(yoy_ai_traf_pct)
+        mtd_h1, mtd_h2 = st.columns([1.8, 3.2])
+        with mtd_h1:
+            st.markdown('<div class="flex-center" style="margin:30px 0 8px 0;"><div class="icon-square bg-purple"><i class="fa-solid fa-chart-simple"></i></div><h3 class="text-main" style="margin:0; font-size:22px;">MTD Monitoring</h3></div>', unsafe_allow_html=True)
+            st.caption(f"✦ 默认观测窗口为 T-2 所在月（{default_mtd_start.strftime('%Y-%m-%d')} ~ {default_mtd_end.strftime('%Y-%m-%d')}），修改下方日期后 MoM / YoY 自动对齐重算。")
+        with mtd_h2:
+            st.markdown('<div style="height:24px;"></div>', unsafe_allow_html=True)
+            d_c1, d_c2, d_c3 = st.columns([1.2, 1.2, 1.1])
+            with d_c1:
+                mtd_start = st.date_input("📅 起始日期", format="YYYY-MM-DD", key="mtd_start_input")
+            with d_c2:
+                mtd_end = st.date_input("📅 结束日期", format="YYYY-MM-DD", key="mtd_end_input")
+            with d_c3:
+                st.markdown('<div style="height:28px;"></div>', unsafe_allow_html=True)
+                st.button("↩️ 默认 T-2 MTD", on_click=reset_mtd_dates, use_container_width=True, key="btn_reset_mtd")
 
-        st.markdown(f"""
-        <div class="soft-card" style="display: flex; justify-content: space-between; text-align: left; padding-bottom:30px;">
-            <div style="flex: 1;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Sales MTD <span class="compare-date-str">{curr_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 32px;">$ {mtd_sales:,.2f}</h2>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Month <span class="compare-date-str">{lm_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">$ {real_lm_sales:,.2f}</h2>
-                <span style="color: {c1_m}; font-weight: 600; background: {bg1_m}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr1_m} {abs(mom_sales_pct):.1f}% MoM</span>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Year <span class="compare-date-str">{ly_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">$ {real_ly_sales:,.2f}</h2>
-                <span style="color: {c1_y}; font-weight: 600; background: {bg1_y}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr1_y} {abs(yoy_sales_pct):.1f}% YoY</span>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        st.markdown(f"""
-        <div class="soft-card" style="display: flex; justify-content: space-between; text-align: left; padding-bottom:30px;">
-            <div style="flex: 1;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Traffic MTD <span class="compare-date-str">{curr_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 32px;">{mtd_traffic:,.0f}</h2>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Month <span class="compare-date-str">{lm_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{real_lm_traffic:,.0f}</h2>
-                <span style="color: {c2_m}; font-weight: 600; background: {bg2_m}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr2_m} {abs(mom_traf_pct):.1f}% MoM</span>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Year <span class="compare-date-str">{ly_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{real_ly_traffic:,.0f}</h2>
-                <span style="color: {c2_y}; font-weight: 600; background: {bg2_y}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr2_y} {abs(yoy_traf_pct):.1f}% YoY</span>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        # 🔥 修改：非品牌词非Blog非utm Clicks MTD
-        st.markdown(f"""
-        <div class="soft-card" style="display: flex; justify-content: space-between; text-align: left; padding-bottom:30px;">
-            <div style="flex: 1;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Clicks MTD (非品牌词非Blog非utm) <span class="compare-date-str">{gsc_curr_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 32px;">{mtd_gsc_clicks:,.0f}</h2>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Month <span class="compare-date-str">{gsc_lm_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{real_lm_gsc_clicks:,.0f}</h2>
-                <span style="color: {c3_m}; font-weight: 600; background: {bg3_m}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr3_m} {abs(mom_gsc_clicks_pct):.1f}% MoM</span>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Year <span class="compare-date-str">{gsc_ly_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{real_ly_gsc_clicks:,.0f}</h2>
-                <span style="color: {c3_y}; font-weight: 600; background: {bg3_y}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr3_y} {abs(yoy_gsc_clicks_pct):.1f}% YoY</span>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        # 🔥 修改：非品牌词非Blog非utm Impressions MTD
-        st.markdown(f"""
-        <div class="soft-card" style="display: flex; justify-content: space-between; text-align: left; padding-bottom:30px;">
-            <div style="flex: 1;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Impressions MTD (非品牌词非Blog非utm) <span class="compare-date-str">{gsc_curr_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 32px;">{mtd_gsc_imp:,.0f}</h2>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Month <span class="compare-date-str">{gsc_lm_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{real_lm_gsc_imp:,.0f}</h2>
-                <span style="color: {c4_m}; font-weight: 600; background: {bg4_m}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr4_m} {abs(mom_gsc_imp_pct):.1f}% MoM</span>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Year <span class="compare-date-str">{gsc_ly_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{real_ly_gsc_imp:,.0f}</h2>
-                <span style="color: {c4_y}; font-weight: 600; background: {bg4_y}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr4_y} {abs(yoy_gsc_imp_pct):.1f}% YoY</span>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
+        if mtd_start > mtd_end:
+            st.warning("⚠️ 起始日期晚于结束日期，已自动为您互换区间计算。")
+            mtd_start, mtd_end = mtd_end, mtd_start
 
-        # 🔥 新增：Superset GEO 销售额 MTD
-        st.markdown(f"""
-        <div class="soft-card" style="display: flex; justify-content: space-between; text-align: left; padding-bottom:30px;">
-            <div style="flex: 1;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Superset GEO Sales MTD <span class="compare-date-str">{curr_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 32px;">$ {mtd_geo_sales:,.2f}</h2>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Month <span class="compare-date-str">{lm_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">$ {real_lm_geo_sales:,.2f}</h2>
-                <span style="color: {c5_m}; font-weight: 600; background: {bg5_m}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr5_m} {abs(mom_geo_sales_pct):.1f}% MoM</span>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Year <span class="compare-date-str">{ly_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">$ {real_ly_geo_sales:,.2f}</h2>
-                <span style="color: {c5_y}; font-weight: 600; background: {bg5_y}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr5_y} {abs(yoy_geo_sales_pct):.1f}% YoY</span>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
+        # 自动对齐上月同期与去年同期（同日区间，天数不足自动取月末最后一天）
+        lm_start = shift_months(mtd_start, -1)
+        lm_end = shift_months(mtd_end, -1)
+        ly_start = shift_months(mtd_start, -12)
+        ly_end = shift_months(mtd_end, -12)
 
-        # 🔥 新增：AI Assistant 流量 MTD
-        st.markdown(f"""
-        <div class="soft-card" style="display: flex; justify-content: space-between; text-align: left; padding-bottom:30px;">
-            <div style="flex: 1;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">AI Assistant Traffic MTD <span class="compare-date-str">{curr_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 32px;">{mtd_ai_traffic:,.0f}</h2>
+        curr_str = f"({mtd_start.strftime('%Y-%m-%d')} ~ {mtd_end.strftime('%Y-%m-%d')})"
+        lm_str   = f"({lm_start.strftime('%Y-%m-%d')} ~ {lm_end.strftime('%Y-%m-%d')})"
+        ly_str   = f"({ly_start.strftime('%Y-%m-%d')} ~ {ly_end.strftime('%Y-%m-%d')})"
+
+        mtd_cols = [col for col, dt in date_mapping.items() if mtd_start <= dt <= mtd_end]
+        lm_cols  = [col for col, dt in date_mapping.items() if lm_start <= dt <= lm_end]
+        ly_cols  = [col for col, dt in date_mapping.items() if ly_start <= dt <= ly_end]
+
+        mtd_sales = get_sum('Superset SEO销售额', mtd_cols, True)
+        real_lm_sales = get_sum('Superset SEO销售额', lm_cols, True)
+        real_ly_sales = get_sum('Superset SEO销售额', ly_cols, True)
+
+        mtd_traffic = get_sum('SEO流量', mtd_cols)
+        real_lm_traffic = get_sum('SEO流量', lm_cols)
+        real_ly_traffic = get_sum('SEO流量', ly_cols)
+
+        target_gsc_cat = '点击(非品牌词非Blog非utm)'
+        mtd_gsc_clicks = get_gsc_sum(df_gsc, target_gsc_cat, 'clicks', mtd_start, mtd_end)
+        real_lm_gsc_clicks = get_gsc_sum(df_gsc, target_gsc_cat, 'clicks', lm_start, lm_end)
+        real_ly_gsc_clicks = get_gsc_sum(df_gsc, target_gsc_cat, 'clicks', ly_start, ly_end)
+
+        mtd_gsc_imp = get_gsc_sum(df_gsc, target_gsc_cat, 'impressions', mtd_start, mtd_end)
+        real_lm_gsc_imp = get_gsc_sum(df_gsc, target_gsc_cat, 'impressions', lm_start, lm_end)
+        real_ly_gsc_imp = get_gsc_sum(df_gsc, target_gsc_cat, 'impressions', ly_start, ly_end)
+
+        mtd_geo_sales = get_sum('Superset GEO销售额', mtd_cols, True)
+        real_lm_geo_sales = get_sum('Superset GEO销售额', lm_cols, True)
+        real_ly_geo_sales = get_sum('Superset GEO销售额', ly_cols, True)
+
+        mtd_ai_traffic = get_sum('AI Assistant 流量', mtd_cols)
+        real_lm_ai_traffic = get_sum('AI Assistant 流量', lm_cols)
+        real_ly_ai_traffic = get_sum('AI Assistant 流量', ly_cols)
+
+        def render_mtd_badge(curr_val, prev_val, tag_label):
+            if prev_val == 0:
+                if curr_val == 0:
+                    return f'<span style="color: #8E8CA7; font-weight: 600; background: #F6F8FA; padding: 4px 12px; border-radius: 8px; font-size: 13px;">- 0.0% {tag_label}</span>'
+                return f'<span style="color: #8E8CA7; font-weight: 600; background: #F6F8FA; padding: 4px 12px; border-radius: 8px; font-size: 13px;">N/A {tag_label}</span>'
+            pct = ((curr_val - prev_val) / prev_val) * 100
+            color = "#FF6475" if pct < 0 else "#22C55E"
+            bg = "#FFF0F2" if pct < 0 else "#F0FDF4"
+            arrow = "↓" if pct < 0 else "↑"
+            return f'<span style="color: {color}; font-weight: 600; background: {bg}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arrow} {abs(pct):.1f}% {tag_label}</span>'
+
+        def render_mtd_card(title, curr_val, lm_val, ly_val, is_currency=False):
+            fmt_curr = f"$ {curr_val:,.2f}" if is_currency else f"{curr_val:,.0f}"
+            fmt_lm   = f"$ {lm_val:,.2f}"   if is_currency else f"{lm_val:,.0f}"
+            fmt_ly   = f"$ {ly_val:,.2f}"   if is_currency else f"{ly_val:,.0f}"
+            mom_badge = render_mtd_badge(curr_val, lm_val, "MoM")
+            yoy_badge = render_mtd_badge(curr_val, ly_val, "YoY")
+            st.markdown(f"""
+            <div class="soft-card" style="display: flex; justify-content: space-between; text-align: left; padding-bottom:30px;">
+                <div style="flex: 1;">
+                    <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">{title} <span class="compare-date-str">{curr_str}</span></p>
+                    <h2 class="text-main" style="margin: 0; font-size: 32px;">{fmt_curr}</h2>
+                </div>
+                <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
+                    <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Month <span class="compare-date-str">{lm_str}</span></p>
+                    <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{fmt_lm}</h2>
+                    {mom_badge}
+                </div>
+                <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
+                    <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Year <span class="compare-date-str">{ly_str}</span></p>
+                    <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{fmt_ly}</h2>
+                    {yoy_badge}
+                </div>
             </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Month <span class="compare-date-str">{lm_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{real_lm_ai_traffic:,.0f}</h2>
-                <span style="color: {c6_m}; font-weight: 600; background: {bg6_m}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr6_m} {abs(mom_ai_traf_pct):.1f}% MoM</span>
-            </div>
-            <div style="flex: 1; border-left: 2px solid #F0F1F6; padding-left: 30px;">
-                <p class="text-muted" style="font-size: 14px; margin-bottom: 8px;">Last Year <span class="compare-date-str">{ly_str}</span></p>
-                <h2 class="text-main" style="margin: 0; font-size: 26px; margin-bottom: 12px;">{real_ly_ai_traffic:,.0f}</h2>
-                <span style="color: {c6_y}; font-weight: 600; background: {bg6_y}; padding: 4px 12px; border-radius: 8px; font-size: 13px;">{arr6_y} {abs(yoy_ai_traf_pct):.1f}% YoY</span>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
+            """, unsafe_allow_html=True)
+
+        render_mtd_card("Sales MTD", mtd_sales, real_lm_sales, real_ly_sales, is_currency=True)
+        render_mtd_card("Traffic MTD", mtd_traffic, real_lm_traffic, real_ly_traffic, is_currency=False)
+        render_mtd_card("Clicks MTD (非品牌词非Blog非utm)", mtd_gsc_clicks, real_lm_gsc_clicks, real_ly_gsc_clicks, is_currency=False)
+        render_mtd_card("Impressions MTD (非品牌词非Blog非utm)", mtd_gsc_imp, real_lm_gsc_imp, real_ly_gsc_imp, is_currency=False)
+        render_mtd_card("Superset GEO Sales MTD", mtd_geo_sales, real_lm_geo_sales, real_ly_geo_sales, is_currency=True)
+        render_mtd_card("AI Assistant Traffic MTD", mtd_ai_traffic, real_lm_ai_traffic, real_ly_ai_traffic, is_currency=False)
 
         st.markdown('<br><hr style="border:1px solid #E2E8F0; margin: 20px 0;"><br>', unsafe_allow_html=True)
 
         # ==========================================
-        # 4. & 5. 区间维度与计算
+        # 4. & 5. 区间维度与计算 (Interval Analysis)
         # ==========================================
         valid_dates = list(date_mapping.values())
         min_date = min(valid_dates) if valid_dates else date.today()
@@ -840,7 +1100,7 @@ try:
         # 5.3 Interval 维度的专属趋势图 (流量 + 销售)
         # ==========================================
         def get_trend_series(metric, cols, is_curr=False):
-            target = metric.replace(' ', '').lower()
+            target = re.sub(r'\s+', '', metric).lower()
             data = df_es[df_es['Metric_Norm'] == target]
             if not data.empty and cols:
                 vals = data[cols].iloc[0].astype(str).str.replace(',', '', regex=False)
@@ -884,8 +1144,8 @@ try:
         st.plotly_chart(fig_traffic, use_container_width=True)
         st.markdown('</div>', unsafe_allow_html=True)
 
-        sales_metrics_options = ['Superset SEO销售额', 'GA4 SEO销售额']
-        sales_colors = {'Superset SEO销售额': '#FF6475', 'GA4 SEO销售额': '#FFB000'}
+        sales_metrics_options = ['Superset SEO销售额', 'GA4 SEO销售额', 'Superset GEO销售额']
+        sales_colors = {'Superset SEO销售额': '#FF6475', 'GA4 SEO销售额': '#FFB000', 'Superset GEO销售额': '#7C3AED'}
 
         st.markdown('<div class="soft-card" style="padding-bottom:10px;"><div class="flex-center" style="margin-bottom:20px; justify-content:space-between;"><div class="flex-center"><div class="icon-small bg-red flex-center" style="justify-content:center;"><i class="fa-solid fa-chart-area"></i></div><span class="text-main" style="font-weight:700; font-size:16px;">Sales Trend Breakdown (Selected Interval)</span></div></div>', unsafe_allow_html=True)
         selected_sales_metrics = st.multiselect("Select Sales Metrics", sales_metrics_options, default=['Superset SEO销售额', 'GA4 SEO销售额'], label_visibility="collapsed", key="interval_sales_sel")
@@ -923,11 +1183,9 @@ try:
         
         col_w1, col_w2, _ = st.columns([1, 1, 2])
         
-        # 💡 智能计算自然周：精准回推到最近的一个“上周日”，依次划定两个标准的周一至周日周期
         days_since_sunday = today.weekday() + 1 
         default_w2_end = today - timedelta(days=days_since_sunday)       # 上周日
         default_w2_start = default_w2_end - timedelta(days=6)            # 上周一
-        
         default_w1_end = default_w2_start - timedelta(days=1)            # 上上周日
         default_w1_start = default_w1_end - timedelta(days=6)            # 上上周一
         
@@ -982,7 +1240,6 @@ try:
                     return df[matched_cols[0]].sum()
                 return 0
                 
-            # 💡 核心更新：在 销售额 (AI assistant) 正下方新增 Superset GEO销售额
             metrics_list = [
                 ("销售额 (Superset)", "currency", "es", "Superset SEO销售额"),
                 ("销售额 (GA4)", "currency", "es", "GA4 SEO销售额"),
@@ -1018,7 +1275,6 @@ try:
                 raw_table_data.append({"日期": m_name, "W1": v1, "W2": v2, "_type": m_type})
             
             df_compare_base = pd.DataFrame(raw_table_data)
-            
             table_container = st.empty()
             
             with st.expander("⚙️Edit Raw Values"):
@@ -1079,7 +1335,6 @@ try:
         global_default_start = date(current_year, current_month, 1)
         global_date_range = st.date_input("🗓️ Select Global Date Range", [global_default_start, today], key="global_date_picker")
 
-        # 为 df_es 生成统一的过滤列 (供 AI 日度趋势和 Raw Data 表格 1 使用)
         if len(global_date_range) == 2:
             g_start, g_end = global_date_range
             global_cols_es = [col for col, dt in date_mapping.items() if g_start <= dt <= g_end]
@@ -1162,7 +1417,6 @@ try:
             
             st.markdown('<br><hr style="border:1px solid #E2E8F0; margin: 20px 0;"><br>', unsafe_allow_html=True)
 
-
         # ==========================================
         # 7. GSC Performance Tracking
         # ==========================================
@@ -1184,8 +1438,6 @@ try:
             plot_gsc_df = df_gsc.copy()
             if len(global_date_range) == 2:
                 plot_gsc_df = plot_gsc_df[(plot_gsc_df['Date'] >= global_date_range[0]) & (plot_gsc_df['Date'] <= global_date_range[1])]
-            
-            font_style = dict(family="Poppins, sans-serif", color="#8E8CA7")
             
             st.markdown(f'<div class="soft-card" style="padding-bottom:10px;"><div class="flex-center" style="margin-bottom:20px;"><div class="icon-small bg-blue flex-center" style="justify-content:center;"><i class="fa-solid fa-eye"></i></div><span class="text-main" style="font-weight:700; font-size:16px;">Volume: Impressions vs Clicks ({selected_gsc_cat})</span></div>', unsafe_allow_html=True)
             
@@ -1228,7 +1480,6 @@ try:
         # ==========================================
         st.markdown('<div class="flex-center" style="margin-bottom:20px;"><div class="icon-square bg-purple"><i class="fa-solid fa-robot"></i></div><h3 class="text-main" style="margin:0; font-size:22px;">AI Performance Tracking</h3></div>', unsafe_allow_html=True)
         
-        # --- 图表 1：AI Assistant (联动 global_date_range，新增 Superset GEO销售额 折线) ---
         st.markdown('<div class="soft-card" style="padding-bottom:10px;"><div class="flex-center" style="margin-bottom:20px; justify-content:space-between;"><div class="flex-center"><div class="icon-small bg-purple flex-center" style="justify-content:center;"><i class="fa-solid fa-chart-line"></i></div><span class="text-main" style="font-weight:700; font-size:16px;">AI Assistant Trend (Daily)</span></div></div>', unsafe_allow_html=True)
         
         fig_ai_daily = make_subplots(specs=[[{"secondary_y": True}]])
@@ -1249,7 +1500,6 @@ try:
         st.caption("✦ 备注：不包括 AI Overview / AI Mode")
         st.markdown('</div>', unsafe_allow_html=True)
 
-        # --- 图表 2：AI Mode / Overview Performance ---
         if not df_ai.empty:
             st.markdown('<div class="soft-card" style="padding-bottom:10px;"><div class="flex-center" style="margin-bottom:20px; justify-content:space-between;"><div class="flex-center"><div class="icon-small bg-green flex-center" style="justify-content:center;"><i class="fa-solid fa-microchip"></i></div><span class="text-main" style="font-weight:700; font-size:16px;">AI Overview / AI Mode Performance</span></div></div>', unsafe_allow_html=True)
             
@@ -1284,7 +1534,6 @@ try:
             st.plotly_chart(fig_ai_overview, use_container_width=True)
             st.caption("✦ 备注：只包括 AI Overview / AI Mode")
             st.markdown('</div>', unsafe_allow_html=True)
-
 
         # ==========================================
         # 8. 底层数据明细 (Raw Data Matrix)
