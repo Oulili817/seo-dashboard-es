@@ -130,10 +130,8 @@ if not st.session_state["authenticated"]:
 # ==========================================
 # 0.2 目标规则与本地兜底配置
 # ==========================================
-# GEO 目标从 2026-11 起设立，早于该月份的 GEO 目标统一为 0
 GEO_START_MONTH = "2026-11"
 
-# 仅在网络请求失败或某月在表中尚未填写时作为兜底（不再覆盖真实表格值）
 FALLBACK_MONTHLY_TARGETS = {
     "2026-10": {"sales": 3700.0, "traffic": 7000, "geo_sales": 0.0,    "ai_traffic": 0},
     "2026-11": {"sales": 6500.0, "traffic": 8500, "geo_sales": 1200.0, "ai_traffic": 800},
@@ -148,7 +146,6 @@ GSC_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTzi-PSTqsbOE_3Gm
 SUPERSET_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTzi-PSTqsbOE_3GmT9xOU-2UNiXhlUYeW118jPq4pFBY3arsMbVtIr1BAMbv5qYL3BFmKqzcb5vBAO/pub?gid=1272454464&single=true&output=csv"
 AI_CSV_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vTzi-PSTqsbOE_3GmT9xOU-2UNiXhlUYeW118jPq4pFBY3arsMbVtIr1BAMbv5qYL3BFmKqzcb5vBAO/pub?gid=779297131&single=true&output=csv"
 
-# 三个月度目标表 CSV 数据源（均按横排站点提取 ES 站 D 列 / P 列）
 TARGET_SALES_GEO_URL  = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1053374360&single=true&output=csv"
 TARGET_TRAFFIC_URL    = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1412442572&single=true&output=csv"
 TARGET_AI_TRAFFIC_URL = "https://docs.google.com/spreadsheets/d/e/2PACX-1vT4KTuYQtC6xsRIwgWLDK9aJUhqmKDmUg4XmMxbsKadyj4QSRM9GNvDjyYz7z8vzKj8nohA7a8ukiLz/pub?gid=1422984365&single=true&output=csv"
@@ -198,12 +195,6 @@ def parse_daily_ym(val):
     return None
 
 def parse_sales_geo_target_csv(url):
-    """
-    精准解析《SEO销售额目标完成情况》表（gid=1053374360）：
-    - 左侧区块（A~K列）：A列为逐日日期 + 月底汇总行（总计 / 分站点目标 / 完成率），D列（索引3）为 ES 站 SEO 销售额
-    - 右侧区块（M~W列）：M列（或与A列同行对齐）为 GEO 日期与汇总行，P列（索引15）为 ES 站 GEO 销售额
-    - 仅记录 >= GEO_START_MONTH 的 GEO 目标；同时提取官方月度【总计】作为历史月实际校验值
-    """
     targets, actuals = {}, {}
     status = {"ok": False, "rows_matched": 0, "error": None, "sample_headers": []}
     try:
@@ -212,7 +203,6 @@ def parse_sales_geo_target_csv(url):
             status["error"] = "CSV 内容为空"
             return targets, actuals, status
 
-        # 表头预览
         for r_i in range(min(2, len(df))):
             row_prev = [
                 f"{chr(65+c) if c < 26 else c}:{str(df.iloc[r_i, c]).strip()}"
@@ -222,7 +212,6 @@ def parse_sales_geo_target_csv(url):
             if row_prev:
                 status["sample_headers"].append(" | ".join(row_prev[:10]))
 
-        # 动态定位左右两个区块的 ES 列（默认 D=3, P=15）
         es_seo_col = 3
         es_geo_col = 15 if df.shape[1] > 15 else None
 
@@ -237,7 +226,6 @@ def parse_sales_geo_target_csv(url):
                         es_geo_col = c_i
                         break
 
-        # 通用区块扫描函数：根据指定标签列和 ES 数值列提取每个月的 分站点目标 和 总计
         def scan_block(label_col, val_col, field_key, min_target_ym=None):
             matched = 0
             cur_ym = None
@@ -250,20 +238,17 @@ def parse_sales_geo_target_csv(url):
                 if not lbl or lbl.lower() == 'nan':
                     continue
 
-                # 1) 逐日日期行 -> 锁定当前所属月份
                 ym = parse_daily_ym(lbl)
                 if ym:
                     cur_ym = ym
                     cur_year = int(ym[:4])
                     continue
 
-                # 2) 年份标题行（如 2026年 (SEO)）
                 m_yr = re.search(r'(20\d{2})\s*年?', lbl)
                 if m_yr and ('目标' not in lbl) and ('总计' not in lbl):
                     cur_year = int(m_yr.group(1))
                     continue
 
-                # 3) 如果遇到 "10月SEO总目标" 且之前没抓到 cur_ym，用它补齐年份月份
                 if cur_ym is None and cur_year is not None:
                     m_mo = re.search(r'(\d{1,2})\s*月', lbl)
                     if m_mo and '目标' in lbl:
@@ -272,24 +257,20 @@ def parse_sales_geo_target_csv(url):
                 if not cur_ym or val_col is None or val_col >= df.shape[1]:
                     continue
 
-                # 4) 分站点目标行
                 if '分站点目标' in lbl or (lbl.endswith('目标') and '总目标' not in lbl):
                     num = parse_clean_number(df.iloc[r_i, val_col])
                     if num is not None:
                         if min_target_ym is None or cur_ym >= min_target_ym:
                             targets.setdefault(cur_ym, {})[field_key] = num
                             matched += 1
-                # 5) 月度实际总计行
                 elif lbl == '总计' or ('总计' in lbl and '目标' not in lbl):
                     num = parse_clean_number(df.iloc[r_i, val_col])
                     if num is not None:
                         actuals.setdefault(cur_ym, {})[field_key] = num
             return matched
 
-        # 扫描左侧 SEO 销售额区块（A列标签 + D列ES数值）
         seo_matched = scan_block(0, es_seo_col, "sales", min_target_ym=None)
 
-        # 扫描右侧 GEO 销售额区块（自动探测 M 列等独立标签列；若共用 A 列则直接用 A 列）
         geo_matched = 0
         if es_geo_col is not None and es_geo_col < df.shape[1]:
             geo_label_col = None
@@ -311,12 +292,6 @@ def parse_sales_geo_target_csv(url):
     return targets, actuals, status
 
 def parse_monthly_block_target_csv(url, field_key, default_year, today_date, min_target_ym=None):
-    """
-    精准解析《SEO月度流量目标》（gid=1412442572）与《GEO月度目标》（gid=1422984365）：
-    - 按月分块由上至下倒序排列（如 11月份目标 -> 10月份目标 / 10月份实际完成 -> 9月份...）
-    - 表头行横向列出 DE / FR / ES / IT...，ES 对应 D 列（索引3）
-    - 自动识别跨年（如从 1月份 往下遇到 12月份 时年份自动 -1），并同步提取目标值与实际完成值
-    """
     targets, actuals = {}, {}
     status = {"ok": False, "rows_matched": 0, "error": None, "sample_headers": []}
     try:
@@ -334,7 +309,7 @@ def parse_monthly_block_target_csv(url, field_key, default_year, today_date, min
             if row_prev:
                 status["sample_headers"].append(" | ".join(row_prev[:8]))
 
-        es_col = 3  # 默认 D 列
+        es_col = 3
         cur_year = default_year
         prev_mo = None
         has_explicit_year = False
@@ -345,13 +320,11 @@ def parse_monthly_block_target_csv(url, field_key, default_year, today_date, min
             if not row_cells:
                 continue
 
-            # 1) 站点表头行（横向含 DE / FR / ES）-> 更新 ES 列索引
             upper_row = [str(x).strip().upper() if pd.notna(x) else '' for x in row.values]
             if 'ES' in upper_row and ('DE' in upper_row or 'FR' in upper_row or '总计' in upper_row):
                 es_col = upper_row.index('ES')
                 continue
 
-            # 2) 标题行若显式标注年份（如 2025年SEO流量目标）-> 锁定年份
             row_joined = " ".join(row_cells)
             lbl = str(row.iloc[0]).strip() if pd.notna(row.iloc[0]) else ''
             if not any(k in lbl for k in ['目标', '实际', '完成']):
@@ -362,11 +335,9 @@ def parse_monthly_block_target_csv(url, field_key, default_year, today_date, min
                     has_explicit_year = True
                 continue
 
-            # 3) 跳过完成率行
             if '率' in lbl:
                 continue
 
-            # 4) 解析 A 列中的月份（支持 "11月份目标" / "10月份实际完成" / "2026年10月目标" / "2026-10目标"）
             m_full = re.search(r'(20\d{2})\s*[-/.年]\s*(\d{1,2})', lbl)
             m_mo_only = re.search(r'(\d{1,2})\s*月', lbl)
 
@@ -380,11 +351,9 @@ def parse_monthly_block_target_csv(url, field_key, default_year, today_date, min
                 if not (1 <= mo <= 12):
                     continue
                 if prev_mo is None:
-                    # 首个无年份月份若大于当前月+1（例如跨年初 1 月表里最顶行仍是 12 月），自动回退一年
                     if (not has_explicit_year) and mo > today_date.month + 1 and cur_year == today_date.year:
                         cur_year -= 1
                 elif mo > prev_mo:
-                    # 自上而下倒序排列时，月份突然变大（如 1月 -> 12月）代表跨入上一年
                     cur_year -= 1
                 yr = cur_year
             else:
@@ -413,7 +382,6 @@ def parse_monthly_block_target_csv(url, field_key, default_year, today_date, min
 
 @st.cache_data(ttl=600)
 def load_all_targets(sales_geo_url, traffic_url, ai_traffic_url, default_year, today_date):
-    """合并三个 Google Sheets 目标表的 ES 月度目标值与官方月度实际值"""
     merged_targets = {}
     merged_actuals = {}
     statuses = {}
@@ -444,7 +412,6 @@ def load_and_clean_data(url):
     bust_url = f"{url}&_t={int(datetime.now().timestamp())}"
     df_raw = pd.read_csv(bust_url, header=None)
 
-    # 1. 自动扫描整张表，找出所有站点的“日期表头行”
     def is_date_header(row):
         cnt = 0
         for val in row.iloc[1:10]:
@@ -460,7 +427,6 @@ def load_and_clean_data(url):
 
     header_rows = [i for i in range(len(df_raw)) if is_date_header(df_raw.iloc[i])]
 
-    # 2. 自动定位 Callie ES 表头行，并完整截取到下一个站点之前
     es_header_idx = None
     for idx in header_rows:
         candidates = [str(df_raw.iloc[idx, 0]).strip().lower()]
@@ -547,34 +513,94 @@ def load_superset_data(url):
             
     return df_super.sort_values('_Sort_Date').reset_index(drop=True)
 
+# 💡 核心升级：兼容双行表头（类 GSC）与单行表头，统一解析展示 / 点击 / CTR
 @st.cache_data(ttl=600)
 def load_ai_data(url):
     bust_url = f"{url}&_t={int(datetime.now().timestamp())}"
     df_raw = pd.read_csv(bust_url, header=None)
-    
-    second_row_str = " ".join([str(x) for x in df_raw.iloc[1].values]).lower() if len(df_raw) > 1 else ""
-    
-    if 'date' in second_row_str or '时间' in second_row_str or 'clicks' in second_row_str or 'impressions' in second_row_str:
+    if df_raw.empty:
+        return pd.DataFrame()
+
+    def classify_ai_submetric(sub_str):
+        low = str(sub_str).strip().lower()
+        if 'ctr' in low or '点击率' in low:
+            return 'CTR'
+        if 'click' in low or '点击' in low:
+            return 'Clicks'
+        if 'impression' in low or '展示' in low or '曝光' in low:
+            return 'Impressions'
+        return str(sub_str).strip()
+
+    def split_single_row_ai_col(col_name):
+        s = str(col_name).strip()
+        low = s.lower()
+        if 'ctr' in low or '点击率' in low:
+            metric = 'CTR'
+            dim = re.sub(r'[\s\-_—:：]*[（(]?\s*(点击率|ctr)\s*[）)]?\s*$', '', s, flags=re.IGNORECASE).strip()
+        elif 'click' in low or '点击' in low:
+            metric = 'Clicks'
+            dim = re.sub(r'[\s\-_—:：]*[（(]?\s*(点击次数|点击量|点击|clicks?)\s*[）)]?\s*$', '', s, flags=re.IGNORECASE).strip()
+        elif 'impression' in low or '展示' in low or '曝光' in low:
+            metric = 'Impressions'
+            dim = re.sub(r'[\s\-_—:：]*[（(]?\s*(展示次数|展示量|展示|曝光量|曝光|impressions?)\s*[）)]?\s*$', '', s, flags=re.IGNORECASE).strip()
+        else:
+            metric = 'Impressions'
+            dim = s
+        dim = dim.strip(' -_—:：') or s
+        return f"{dim} - {metric}"
+
+    is_two_row_header = False
+    if len(df_raw) > 1:
+        r1_first = str(df_raw.iloc[1, 0]).strip() if pd.notna(df_raw.iloc[1, 0]) else ""
+        r1_first_is_date = bool(re.match(r'^(20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]20\d{2})', r1_first))
+        second_row_str = " ".join([str(x) for x in df_raw.iloc[1].values if pd.notna(x)]).lower()
+        if (not r1_first_is_date) and any(k in second_row_str for k in ['date', '时间', '日期', 'clicks', 'impressions', 'ctr', '点击', '展示', '曝光', '点击率']):
+            is_two_row_header = True
+
+    if is_two_row_header:
         row0 = df_raw.iloc[0].replace(r'^\s*$', pd.NA, regex=True).ffill()
         row1 = df_raw.iloc[1]
         clean_cols = []
-        for cat, sub in zip(row0, row1):
-            cat_str = str(cat).strip()
-            sub_str = str(sub).strip()
-            if sub_str.lower() in ['date', '时间', '日期']: clean_cols.append('Date')
-            elif pd.notna(sub) and sub_str.lower() != 'nan': clean_cols.append(f"{cat_str} - {sub_str}")
-            else: clean_cols.append("DropMe")
-                
+        for idx, (cat, sub) in enumerate(zip(row0, row1)):
+            cat_str = "" if pd.isna(cat) else str(cat).strip()
+            sub_str = "" if pd.isna(sub) else str(sub).strip()
+            if sub_str.lower() in ['date', '时间', '日期'] or (cat_str.lower() in ['date', '时间', '日期'] and sub_str == ''):
+                clean_cols.append('Date')
+            elif sub_str != '' and sub_str.lower() != 'nan' and cat_str != '' and cat_str.lower() != 'nan':
+                std_sub = classify_ai_submetric(sub_str)
+                clean_cols.append(f"{cat_str} - {std_sub}")
+            else:
+                clean_cols.append(f"DropMe_{idx}")
+
         df_ai = df_raw.iloc[2:].copy()
         df_ai.columns = clean_cols
-        df_ai = df_ai.loc[:, ~df_ai.columns.str.contains('DropMe')]
+        df_ai = df_ai.loc[:, ~df_ai.columns.str.startswith('DropMe_')]
     else:
         df_ai = pd.read_csv(bust_url)
-        col_map = {}
-        for c in df_ai.columns:
-            if str(c).strip().lower() in ['date', '时间', '日期']: col_map[c] = 'Date'
-        df_ai = df_ai.rename(columns=col_map)
-        
+        new_cols = []
+        for idx, col in enumerate(df_ai.columns):
+            c_str = str(col).strip()
+            if c_str.lower() in ['date', '时间', '日期']:
+                new_cols.append('Date')
+            elif c_str.lower().startswith('unnamed:'):
+                new_cols.append(f"DropMe_{idx}")
+            else:
+                new_cols.append(split_single_row_ai_col(c_str))
+        df_ai.columns = new_cols
+        df_ai = df_ai.loc[:, ~df_ai.columns.str.startswith('DropMe_')]
+
+    # 列名去重保护
+    dedup_cols = []
+    seen = {}
+    for c in df_ai.columns:
+        if c in seen:
+            seen[c] += 1
+            dedup_cols.append(f"{c}_{seen[c]}")
+        else:
+            seen[c] = 0
+            dedup_cols.append(c)
+    df_ai.columns = dedup_cols
+
     if 'Date' in df_ai.columns:
         df_ai['Date'] = df_ai['Date'].astype(str).apply(lambda x: str(x).split('-')[0].strip() if '-' in str(x) and len(str(x)) > 15 else str(x))
         df_ai['Date'] = pd.to_datetime(df_ai['Date'], errors='coerce').dt.date
@@ -582,8 +608,14 @@ def load_ai_data(url):
         
     for col in df_ai.columns:
         if col != 'Date':
-            df_ai[col] = df_ai[col].astype(str).str.replace('%', '', regex=False).str.replace('$', '', regex=False).str.replace(',', '', regex=False)
-            df_ai[col] = pd.to_numeric(df_ai[col], errors='coerce').fillna(0)
+            raw_str = df_ai[col].astype(str)
+            has_pct = raw_str.str.contains('%', na=False).any()
+            cleaned = raw_str.str.replace('%', '', regex=False).str.replace('$', '', regex=False).str.replace(',', '', regex=False)
+            num_series = pd.to_numeric(cleaned, errors='coerce').fillna(0)
+            # 若表内 CTR 为小数形式（如 0.015）且无 %，自动换算为百分比数值
+            if col.endswith(' - CTR') and (not has_pct) and (num_series.max() > 0) and (num_series.max() <= 1):
+                num_series = num_series * 100
+            df_ai[col] = num_series
             
     return df_ai.sort_values('Date').reset_index(drop=True)
 
@@ -637,7 +669,6 @@ try:
         for col in df_es.columns:
             if col not in ['Metric', 'Metric_Norm'] and '_重复_' not in str(col):
                 col_s = str(col).strip()
-                # 仅映射规范的逐日日期列，避免误把月汇总列当成 1 号重复累加
                 if re.match(r'^20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}$', col_s):
                     try:
                         dt = pd.to_datetime(col_s).date()
@@ -724,14 +755,12 @@ try:
         sel_month_start = date(sel_y, sel_m, 1)
         sel_month_end = min(date(sel_y, sel_m, sel_last_day), today) if (sel_y == current_year and sel_m == current_month) else date(sel_y, sel_m, sel_last_day)
 
-        # 按所选自然月从 All 日报汇总实际业绩
         sel_month_cols = [col for col, dt in date_mapping.items() if sel_month_start <= dt <= sel_month_end]
         daily_sales = get_sum('Superset SEO销售额', sel_month_cols, True)
         daily_traffic = get_sum('SEO流量', sel_month_cols)
         daily_geo_sales = get_sum('Superset GEO销售额', sel_month_cols, True)
         daily_ai_traffic = get_sum('AI Assistant 流量', sel_month_cols)
 
-        # 实际完成值口径：目标表已填写官方月度实际完成（如 10月份实际完成 / 历史月总计）时优先取官方月度值，否则取日报实时累加
         is_completed_month = selected_month < default_target_month
         def resolve_actual_value(field_key, daily_val, prefer_sheet_always=False):
             has_sheet_act = (selected_month in sheet_actuals) and (field_key in sheet_actuals[selected_month]) and (sheet_actuals[selected_month][field_key] > 0)
@@ -744,7 +773,6 @@ try:
         sel_geo_sales  = resolve_actual_value("geo_sales", daily_geo_sales, prefer_sheet_always=False)
         sel_ai_traffic = resolve_actual_value("ai_traffic", daily_ai_traffic, prefer_sheet_always=True)
 
-        # 解析目标值：GEO 指标在 2026-11 之前强制为 0；其余按 Google Sheets > 本地同月兜底 > 0
         def resolve_target_value(field_key):
             if field_key in ("geo_sales", "ai_traffic") and selected_month < GEO_START_MONTH:
                 return 0.0, "11月起设立"
@@ -759,7 +787,6 @@ try:
         target_geo_sales, src_geo_sales = resolve_target_value("geo_sales")
         target_ai_traffic, src_ai_traffic = resolve_target_value("ai_traffic")
 
-        # 可选：临时手动预览覆写 & 多月份同步校验面板
         with st.expander(f"🔧 {selected_month} 目标数据源校验 / 临时预览覆写（只读同步，不写入链接）"):
             use_override = st.checkbox("启用临时手动覆写（仅当前页面预览）", value=False, key=f"override_chk_{selected_month}")
             if use_override:
@@ -777,7 +804,6 @@ try:
                     target_ai_traffic = st.number_input("🤖 Target AI Traffic", min_value=0, value=int(target_ai_traffic), step=50, key=f"ov_ai_{selected_month}")
                     src_ai_traffic = "临时覆写"
 
-            # 展示三张目标表解析状态
             status_rows = []
             for label, key in [("SEO & GEO 销售额目标表 (D/P列)", "sales_geo"), ("月度流量目标表 (D列)", "traffic"), ("GEO 流量目标表 (D列)", "ai_traffic")]:
                 st_i = target_statuses.get(key, {})
@@ -789,7 +815,6 @@ try:
                 })
             st.dataframe(pd.DataFrame(status_rows), use_container_width=True, hide_index=True)
 
-            # 展示已从 Google Sheets 成功解析到的各月 ES 目标明细
             if sheet_targets:
                 parsed_preview = []
                 for ym in sorted(sheet_targets.keys(), reverse=True):
@@ -1267,7 +1292,7 @@ try:
         st.markdown('<br><hr style="border:1px solid #E2E8F0; margin: 20px 0;"><br>', unsafe_allow_html=True)
 
         # ==========================================
-        # 6. Weekly Performance Comparison (含 AI Overview 3 个维度与 Superset GEO销售额)
+        # 6. Weekly Performance Comparison (AI Performance 3 行严格对应展示 Impressions)
         # ==========================================
         st.markdown('<div class="flex-center" style="margin-bottom:6px;"><div class="icon-square bg-green"><i class="fa-solid fa-table-columns"></i></div><h3 class="text-main" style="margin:0; font-size:22px;">Weekly Performance Comparison</h3></div>', unsafe_allow_html=True)
         st.caption("✦ Data dynamically aggregated from both Dashboards to mirror your manual report.")
@@ -1310,25 +1335,31 @@ try:
                 for col in df.columns:
                     if ' - ' in col:
                         c_cat, c_sub = col.split(' - ', 1)
-                        if norm_cat(c_cat) == target_cat and c_sub.strip().lower() in ['clicks', '点击']:
+                        if norm_cat(c_cat) == target_cat and c_sub.strip().lower() in ['clicks', '点击', '点击次数']:
                             return df[col].sum()
                     elif norm_cat(col) == target_cat:
                         return df[col].sum()
                 return 0
 
-            def get_ai_val(df, cat):
+            # 💡 核心修复：周对比表中的 AI Performance 三行严格对应 Impressions（展示），不抓 Clicks/CTR
+            def get_ai_val(df, cat, metric='impressions'):
                 if df.empty: return 0
-                target_cat = norm_cat(cat)
+                target_norm = norm_cat(cat)
+                target_aliases = {target_norm}
+                if target_norm == norm_cat("AI Performance（总）"):
+                    target_aliases.add(norm_cat("AI Performance（GSC）"))
+                    target_aliases.add(norm_cat("AI Performance"))
+
                 for col in df.columns:
                     if ' - ' in col:
                         c_cat, c_sub = col.split(' - ', 1)
-                        if norm_cat(c_cat) == target_cat and c_sub.strip().lower() in ['clicks', '点击', '流量', 'value', '数值']:
+                        if norm_cat(c_cat) in target_aliases and c_sub.strip().lower() == metric.lower():
                             return df[col].sum()
-                    elif norm_cat(col) == target_cat:
+
+                for col in df.columns:
+                    low = col.lower()
+                    if norm_cat(col) in target_aliases and not any(k in low for k in ['click', '点击', 'ctr']):
                         return df[col].sum()
-                matched_cols = [col for col in df.columns if norm_cat(cat) in norm_cat(col)]
-                if matched_cols:
-                    return df[matched_cols[0]].sum()
                 return 0
                 
             metrics_list = [
@@ -1358,8 +1389,8 @@ try:
                     v1 = get_sum(m_key, cols_r1, is_curr)
                     v2 = get_sum(m_key, cols_r2, is_curr)
                 elif src == "ai":
-                    v1 = get_ai_val(df_ai_r1, m_key)
-                    v2 = get_ai_val(df_ai_r2, m_key)
+                    v1 = get_ai_val(df_ai_r1, m_key, metric='impressions')
+                    v2 = get_ai_val(df_ai_r2, m_key, metric='impressions')
                 else:
                     v1 = get_gsc_val(df_gsc_r1, m_key)
                     v2 = get_gsc_val(df_gsc_r2, m_key)
@@ -1571,6 +1602,7 @@ try:
         # ==========================================
         st.markdown('<div class="flex-center" style="margin-bottom:20px;"><div class="icon-square bg-purple"><i class="fa-solid fa-robot"></i></div><h3 class="text-main" style="margin:0; font-size:22px;">AI Performance Tracking</h3></div>', unsafe_allow_html=True)
         
+        # --- 图表 1：AI Assistant Trend (Daily) ---
         st.markdown('<div class="soft-card" style="padding-bottom:10px;"><div class="flex-center" style="margin-bottom:20px; justify-content:space-between;"><div class="flex-center"><div class="icon-small bg-purple flex-center" style="justify-content:center;"><i class="fa-solid fa-chart-line"></i></div><span class="text-main" style="font-weight:700; font-size:16px;">AI Assistant Trend (Daily)</span></div></div>', unsafe_allow_html=True)
         
         fig_ai_daily = make_subplots(specs=[[{"secondary_y": True}]])
@@ -1591,38 +1623,108 @@ try:
         st.caption("✦ 备注：不包括 AI Overview / AI Mode")
         st.markdown('</div>', unsafe_allow_html=True)
 
+        # --- 图表 2 & 3：AI Overview / AI Mode Performance（仿照 GSC 点击量样式：展示 vs 点击 + CTR） ---
         if not df_ai.empty:
-            st.markdown('<div class="soft-card" style="padding-bottom:10px;"><div class="flex-center" style="margin-bottom:20px; justify-content:space-between;"><div class="flex-center"><div class="icon-small bg-green flex-center" style="justify-content:center;"><i class="fa-solid fa-microchip"></i></div><span class="text-main" style="font-weight:700; font-size:16px;">AI Overview / AI Mode Performance</span></div></div>', unsafe_allow_html=True)
-            
-            ai_cats = [c for c in df_ai.columns if c != 'Date']
-            raw_ai_cats = list(set([c.split(' - ')[0] for c in ai_cats if ' - ' in c])) if any(' - ' in c for c in ai_cats) else ai_cats
-            
+            st.markdown('<div class="flex-center" style="margin:24px 0 16px 0;"><div class="icon-square bg-green"><i class="fa-solid fa-microchip"></i></div><h3 class="text-main" style="margin:0; font-size:20px;">AI Overview / AI Mode Performance</h3></div>', unsafe_allow_html=True)
+
+            # 按标准化维度去重合并（兼容全/半角括号），并按固定业务顺序排序
+            ai_dim_map = {}
+            for c in df_ai.columns:
+                if ' - ' in c:
+                    d_name = c.split(' - ', 1)[0]
+                    d_key = norm_cat(d_name)
+                    if d_key not in ai_dim_map:
+                        ai_dim_map[d_key] = d_name
+
+            ai_custom_order = [
+                norm_cat("AI Performance（总）"),
+                norm_cat("AI Performance（GSC）"),
+                norm_cat("AI Performance（非Blog）"),
+                norm_cat("AI Performance（Blog）"),
+            ]
+            def ai_cat_sort_key(d_name):
+                nk = norm_cat(d_name)
+                return ai_custom_order.index(nk) if nk in ai_custom_order else 999
+
+            ai_categories = sorted(list(ai_dim_map.values()), key=ai_cat_sort_key)
+
             ai_ctrl_col1, _ = st.columns([1, 1])
             with ai_ctrl_col1:
-                selected_ai_cat = st.selectbox("🎯 Select AI Dimension for Deep Dive", raw_ai_cats if raw_ai_cats else ai_cats, key="ai_cat_sel")
-                
+                selected_ai_cat = st.selectbox("🎯 Select AI Dimension for Deep Dive", ai_categories, key="ai_cat_sel")
+
             plot_ai_df = df_ai.copy()
             if len(global_date_range) == 2:
                 plot_ai_df = plot_ai_df[(plot_ai_df['Date'] >= global_date_range[0]) & (plot_ai_df['Date'] <= global_date_range[1])]
-                
-            fig_ai_overview = go.Figure()
-            matched_cols = [c for c in plot_ai_df.columns if norm_cat(selected_ai_cat) in norm_cat(c)] if raw_ai_cats else [selected_ai_cat]
-            if not matched_cols: matched_cols = [c for c in plot_ai_df.columns if c != 'Date']
-            
-            ai_colors = ["#22C55E", "#FFB000", "#FF6475", "#42D2E6", "#2D235C"]
-            for idx, col in enumerate(matched_cols):
-                color = ai_colors[idx % len(ai_colors)]
-                fig_ai_overview.add_trace(go.Scatter(
-                    x=plot_ai_df['Date'], y=plot_ai_df[col], mode='lines+markers', name=col,
-                    line=dict(color=color, width=3, shape='spline'), marker=dict(size=6),
-                    fill='tozeroy', fillcolor=hex_to_rgba(color, 0.05),
-                    hovertemplate=f'{col}<br>Date: %{{x}}<br>Value: %{{y:,}}<extra></extra>'
-                ))
-                
-            fig_ai_overview.update_layout(font=font_style, paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', margin=dict(l=0, r=0, t=10, b=0), height=350, legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
-            fig_ai_overview.update_xaxes(showgrid=True, gridcolor='#F0F1F6')
-            fig_ai_overview.update_yaxes(showgrid=True, gridcolor='#F0F1F6')
-            st.plotly_chart(fig_ai_overview, use_container_width=True)
+
+            def find_ai_col(df_target, dim_name, sub_metric):
+                t_key = norm_cat(dim_name)
+                for c in df_target.columns:
+                    if ' - ' in c:
+                        c_dim, c_sub = c.split(' - ', 1)
+                        if norm_cat(c_dim) == t_key and c_sub.strip().lower() == sub_metric.lower():
+                            return c
+                return None
+
+            col_ai_imp = find_ai_col(plot_ai_df, selected_ai_cat, "Impressions")
+            col_ai_clk = find_ai_col(plot_ai_df, selected_ai_cat, "Clicks")
+            col_ai_ctr = find_ai_col(plot_ai_df, selected_ai_cat, "CTR")
+
+            # 卡片 A：Volume: Impressions vs Clicks（严格复刻 GSC 点击量柱状 + 折线双轴样式）
+            st.markdown(f'<div class="soft-card" style="padding-bottom:10px;"><div class="flex-center" style="margin-bottom:20px;"><div class="icon-small bg-blue flex-center" style="justify-content:center;"><i class="fa-solid fa-eye"></i></div><span class="text-main" style="font-weight:700; font-size:16px;">Volume: Impressions vs Clicks ({selected_ai_cat})</span></div>', unsafe_allow_html=True)
+
+            fig_ai_vol = make_subplots(specs=[[{"secondary_y": True}]])
+            if col_ai_imp in plot_ai_df.columns:
+                fig_ai_vol.add_trace(
+                    go.Bar(
+                        x=plot_ai_df['Date'], y=plot_ai_df[col_ai_imp], name="Impressions",
+                        marker_color=hex_to_rgba("#42D2E6", 0.4),
+                        hovertemplate='Date: %{x}<br>Impressions: %{y:,}<extra></extra>'
+                    ),
+                    secondary_y=False
+                )
+            if col_ai_clk in plot_ai_df.columns:
+                fig_ai_vol.add_trace(
+                    go.Scatter(
+                        x=plot_ai_df['Date'], y=plot_ai_df[col_ai_clk], mode='lines+markers', name="Clicks",
+                        line=dict(color="#2D235C", width=3, shape='spline'), marker=dict(size=6),
+                        hovertemplate='Date: %{x}<br>Clicks: %{y:,}<extra></extra>'
+                    ),
+                    secondary_y=True
+                )
+
+            fig_ai_vol.update_layout(font=font_style, paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', margin=dict(l=0, r=0, t=10, b=0), height=350, legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+            fig_ai_vol.update_xaxes(showgrid=True, gridcolor='#F0F1F6')
+            fig_ai_vol.update_yaxes(showgrid=True, gridcolor='#F0F1F6', secondary_y=False)
+            fig_ai_vol.update_yaxes(showgrid=False, secondary_y=True)
+            st.plotly_chart(fig_ai_vol, use_container_width=True)
+            st.caption("✦ 备注：只包括 AI Overview / AI Mode")
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            # 卡片 B：Quality: CTR（仿照 GSC Quality 绿色面积折线样式）
+            st.markdown(f'<div class="soft-card" style="padding-bottom:10px;"><div class="flex-center" style="margin-bottom:20px;"><div class="icon-small bg-orange flex-center" style="justify-content:center;"><i class="fa-solid fa-trophy"></i></div><span class="text-main" style="font-weight:700; font-size:16px;">Quality: CTR ({selected_ai_cat})</span></div>', unsafe_allow_html=True)
+
+            fig_ai_ctr = go.Figure()
+            if col_ai_ctr in plot_ai_df.columns:
+                ctr_series = plot_ai_df[col_ai_ctr]
+            elif (col_ai_clk in plot_ai_df.columns) and (col_ai_imp in plot_ai_df.columns):
+                ctr_series = (plot_ai_df[col_ai_clk] / plot_ai_df[col_ai_imp].replace(0, pd.NA)).fillna(0) * 100
+            else:
+                ctr_series = None
+
+            if ctr_series is not None:
+                fig_ai_ctr.add_trace(
+                    go.Scatter(
+                        x=plot_ai_df['Date'], y=ctr_series, mode='lines+markers', name="CTR (%)",
+                        line=dict(color="#22C55E", width=3, shape='spline'), marker=dict(size=5),
+                        fill='tozeroy', fillcolor=hex_to_rgba("#22C55E", 0.1),
+                        hovertemplate='Date: %{x}<br>CTR: %{y:.2f}%<extra></extra>'
+                    )
+                )
+
+            fig_ai_ctr.update_layout(font=font_style, paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', margin=dict(l=0, r=0, t=10, b=0), height=320, legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+            fig_ai_ctr.update_xaxes(showgrid=True, gridcolor='#F0F1F6')
+            fig_ai_ctr.update_yaxes(showgrid=True, gridcolor='#F0F1F6', ticks="outside", ticksuffix="%")
+            st.plotly_chart(fig_ai_ctr, use_container_width=True)
             st.caption("✦ 备注：只包括 AI Overview / AI Mode")
             st.markdown('</div>', unsafe_allow_html=True)
 
